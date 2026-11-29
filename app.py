@@ -2101,11 +2101,13 @@ def order_items(soup, now):
             price = None
         left, absd = it.select_one('.tc-date-left'), it.select_one('.tc-date-time')
         t = it.select_one('.order-desc div')
+        full = t.get_text(' ', strip=True) if t else ''
+        qm = re.search(r'(\d+)\s*шт\.?\s*$', full)            # хвост названия «..., 5 шт.»: читаем до обрезки названия
         buyer, buyer_name = order_buyer(it)
         rows.append({'id': m.group(1) if m else '', 'has_status': st is not None,
                      'status': STATUS.get(st.get_text(strip=True).casefold()) if st else None,
                      'price': price, 'cur': '₽' if '₽' in ptxt else (ptxt[-1:] or '?'),
-                     'title': t.get_text(' ', strip=True)[:120] if t else '',
+                     'title': full[:120], 'qty': int(qm.group(1)) if qm and 1 <= int(qm.group(1)) <= 100000 else 1,
                      'ts': order_time(absd.get_text(' ', strip=True) if absd else '', left.get_text(' ', strip=True) if left else '', now),
                      'buyer': buyer, 'buyer_name': buyer_name})
     return rows
