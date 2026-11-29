@@ -8,12 +8,12 @@
     PLUGIN = {'id': 'demo', 'name': 'Пример', 'version': '1.0', 'description': 'Что делает'}   # id: латиница, цифры, _
     def register(api):
         api.on_orders(lambda rows, now: None)          # строки страницы /orders/trade (из conf_sync, без запросов к сайту)
-        api.every(5, lambda: api.log('тик'), 'задание')  # не чаще раза в минуту, только если плагин включён
+        api.every(5, lambda: api.log('тик'), 'задание')  # не чаще раза в 15 секунд (minutes >= 0.25), только если плагин включён
         api.panel(lambda: {'status': [['Статус', 'ок']]})
         api.action('hello', lambda b: {'note': 'привет'})
 
 Что даёт `api`: `id`, `data_dir` (plugins_data/<id>/, в копии и zip-импорт не входит), `settings()`, `save_settings(dict)`,
-`log(text)`, `notify(text)` (Telegram, событие «Сообщения плагинов»), `account(fn)` (запрос к аккаунту через общий замок, паузы и блокировку при капче),
+`log(text)`, `notify(text)` (Telegram, событие «Сообщения плагинов»), `account(fn, urgent=False)` (запрос к аккаунту через общий замок, паузы и блокировку при капче; `urgent=True` не ждёт конца шага автопилота, для сообщений покупателю), `orders()` (строки страницы /orders/trade, один запрос, только внутри `account`; так плагин видит новые заказы сам, не дожидаясь автопилота),
 `buyer_node(id)`, `chat_send(node, text)`, `chat_history(node)` (оба только внутри `account`), `as_background()`, `UserError`.
 
 Панель — словарь: `warnings` (список строк), `status` (пары), `settings` (`action`, `fields`: key/label/type bool|int|text|longtext/help/min/max/value),

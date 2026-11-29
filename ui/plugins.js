@@ -114,7 +114,8 @@ function plSettingsBlock(root,d,p){
   var connect=forms.filter(function(f){return f.group==='connect';});
   var profForms=forms.filter(function(f){return f.group==='profiles';});
   var profBlocks=blocks.filter(function(b){return b.group==='profiles';});
-  var otherBlocks=blocks.filter(function(b){return b.group!=='profiles';});
+  var lotBlocks=blocks.filter(function(b){return b.group==='lots';});
+  var otherBlocks=blocks.filter(function(b){return b.group!=='profiles'&&b.group!=='lots';});
   if(!connect.length&&!p.settings&&!profForms.length&&!blocks.length)return;
   var key='pl_'+d.id+'_settings',saved=lsGet(key);
   var open=saved===null?!!p.settings_open:saved==='1';
@@ -128,6 +129,10 @@ function plSettingsBlock(root,d,p){
     var c2=plPart(body,'Настройки','Выбор лотов, автоотправка адреса и ссылки, команда, интервалы, шаблон ссылки и стандартные тексты.');
     if(p.settings)plSettings(c2,d,p.settings);
     otherBlocks.forEach(function(bk){c2.appendChild(el('h3','',bk.title));plSettings(c2,d,bk);});
+  }
+  if(lotBlocks.length){
+    var c4=plPart(body,'Что искать в письме по лотам','Для каждого выбранного лота: искать ли ссылку, отправлять ли код и какую именно ссылку искать. Сами лоты выбираются в «Настройках» выше.');
+    lotBlocks.forEach(function(bk){c4.appendChild(el('h3','',bk.title));plSettings(c4,d,bk);});
   }
   if(profForms.length||profBlocks.length){
     var c3=plPart(body,'Профили текстов','Свои тексты и шаблон ссылки для отдельных лотов. Профиль назначается лоту в таблице «Правила по лотам».');

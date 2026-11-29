@@ -7464,8 +7464,10 @@ def h_security_ack(_b=None):
 #     api.log(text)                              журнал плагина (plugins_data/<id>/log.csv; ссылки, пароли и токены писать нельзя)
 #     api.notify(text)                           оповещение в Telegram (событие «Сообщения плагинов»)
 #     api.on_orders(fn)                          fn(rows, now): новые строки страницы /orders/trade (из conf_sync, без запросов к сайту)
-#     api.every(minutes, fn, name)               фоновое задание, не чаще раза в минуту; запускается только если плагин включён
-#     api.account(fn)                            fn() внутри guarded с низким приоритетом: общий замок, паузы PACE, блокировка при капче
+#     api.every(minutes, fn, name)               фоновое задание, не чаще раза в 15 секунд (minutes >= 0.25); запускается только если плагин включён
+#     api.account(fn, urgent=False)              fn() внутри guarded с низким приоритетом: общий замок, паузы PACE, блокировка при капче;
+#                                                urgent=True: приоритет как у владельца (для сообщений покупателю)
+#     api.orders()                               строки страницы /orders/trade (один запрос; только внутри api.account)
 #     api.chat_send(node, text) / api.chat_history(node) / api.buyer_node(buyer_id)   вызывать только внутри api.account
 #     api.my_lots()                              список лотов вашего аккаунта (только внутри api.account)
 #     api.panel(fn) / api.action(name, fn)       панель (fn() -> dict) и кнопки (fn(body) -> dict)
@@ -7528,7 +7530,7 @@ class PluginApi:
         self.order_handlers.append(fn)
 
     def every(self, minutes, fn, name):
-        self.jobs.append({'minutes': max(1, float(minutes)), 'fn': fn, 'name': str(name), 'last': 0.0})
+        self.jobs.append({'minutes': max(0.25, float(minutes)), 'fn': fn, 'name': str(name), 'last': 0.0})   # не чаще раза в 15 с
 
     def panel(self, fn):
         self.panel_fn = fn
@@ -7539,15 +7541,29 @@ class PluginApi:
         self.actions[name] = fn
 
     # --- доступ к аккаунту (только через общий замок и guarded) ---
-    def account(self, fn):
+    def account(self, fn, urgent=False):
         """Выполняет fn() как запрос автопилота: общий замок, низкий приоритет, при блокировке сайта сессия блокируется.
+        urgent=True: приоритет как у запросов владельца (автопилот уступает замок между своими запросами, а не держит его
+        весь шаг): нужен для того, что должно уйти покупателю сразу (адрес, ссылка, код).
         Возвращает результат fn или бросает UserError с текстом причины. Без входа в аккаунт работать не будет."""
         if not ACC['key']:
             raise UserError('Не выполнен вход в аккаунт FunPay.')
-        code, res = guarded(fn)
+        prev = getattr(PRIO, 'low', False)
+        if urgent:
+            PRIO.low = False
+        try:
+            code, res = guarded(fn)
+        finally:
+            PRIO.low = prev
         if code != 200:
             raise UserError((res or {}).get('error') or f'Ошибка {code}')
         return res
+
+    def orders(self):
+        """Строки первой страницы /orders/trade (тот же вид, что в on_orders): плагин может сам и часто смотреть новые заказы,
+        не дожидаясь цикла автопилота. Один запрос к сайту. Вызывать только внутри api.account."""
+        rows, _soup, _used = orders_pages(datetime.datetime.now(), 1)
+        return rows
 
     def my_lots(self):
         """Лоты вашего аккаунта: [{id, title, section, price}] (один запрос страницы профиля). Вызывать только внутри api.account."""
@@ -7670,7 +7686,7 @@ def plugins_loop():
                         traceback.print_exc()
         except Exception:
             traceback.print_exc()
-        time.sleep(10)
+        time.sleep(5)
 
 
 def pl_get(pid):
