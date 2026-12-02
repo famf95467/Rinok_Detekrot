@@ -1,5 +1,5 @@
 # -*- coding: utf-8 -*-
-"""Плагин «Почты SmakMail»: выдача адреса почты покупателю и пересылка magic-link из письма (версия 1.4).
+"""Плагин «Почты SmakMail»: выдача адреса почты покупателю и пересылка magic-link из письма (версия 1.5).
 
 Поток: заказ оплачен -> покупателю в чат уходит адрес свободной почты и инструкция -> покупатель вводит адрес на сайте
 платформы и пишет команду !ссылка -> плагин ждёт письмо по IMAP и отправляет ссылку в чат заказа.
@@ -14,6 +14,9 @@
   - пароли ящиков, токен SmakMail и ссылки не пишутся ни в журнал, ни в ответы API, ни в оповещения, ни в orders.json;
     ссылка живёт только в памяти до отправки в чат;
   - данные лежат в plugins_data/smakmail/ (в резервные копии не входят).
+Версия 1.5: быстрее реакция на команду покупателя. Задание плагина идёт раз в 3 секунды (нужен app.py с правкой plugins_loop),
+чат заказа в первые 15 минут после адреса смотрится каждые ready_poll_sec (по умолчанию 5 с), позже реже (30 с, через 2 часа 120 с).
+Битый байт в токене, списке почт или журнале больше не роняет панель.
 Версия 1.4: (1) письмо действует link_max_age секунд (15 минут), возраст берётся из даты самого письма: более старые письма не
 берутся, покупателю уходит текст «просрочено». (2) Правило лота «mails»: сколько почт выдавать на одну штуку заказа (1..5); число штук читается со страницы заказов (qty из app.py), всего не больше 10. Покупатель
 вводит все почты на сайте и пишет одну команду !ссылка: по каждой почте письмо приходит отдельным сообщением с пометкой почты.
@@ -273,7 +276,7 @@ def wait_for_mail(login, password, want_link, want_code, link_re=None, code_re=N
 
 
 
-PLUGIN = {'id': 'smakmail', 'name': 'Почты SmakMail', 'tab': 'Почты', 'version': '1.4',
+PLUGIN = {'id': 'smakmail', 'name': 'Почты SmakMail', 'tab': 'Почты', 'version': '1.5',
           'description': 'Выдаёт покупателю адрес почты из вашего пула и присылает в чат ссылку и/или код из письма.'}
 
 DEFAULTS = {
@@ -290,7 +293,7 @@ DEFAULTS = {
     'orders_poll_sec': 30,         # как часто плагин сам читает страницу заказов (не меньше 15)
     'link_pattern': DEFAULT_LINK_PATTERN,
     'max_per_tick': 5,             # адресов за одну проверку
-    'ready_poll_sec': 20,          # как часто смотреть чат заказа, который ждёт команду
+    'ready_poll_sec': 5,           # как часто смотреть чат заказа, который ждёт команду (первые 15 минут; потом реже)
     'wait_hours': 6,               # сколько ждать «готово», потом заказ помечается просроченным
     'pool_low': 5,                 # предупреждать, когда непроверенных и свободных ящиков не больше
     'address_text': ('Почта закреплена за вашим заказом #{order}.\nТовар: {item}\nПочта: {email}\n'
@@ -383,7 +386,7 @@ def cfg():
     c['mail_poll_sec'] = max(2, c['mail_poll_sec'])
     c['link_max_age'] = max(60, c['link_max_age'])
     c['orders_poll_sec'] = max(15, c['orders_poll_sec'])
-    c['ready_poll_sec'] = max(10, c['ready_poll_sec'])
+    c['ready_poll_sec'] = max(3, c['ready_poll_sec'])
     c['link_parallel'] = max(1, min(10, c['link_parallel']))
     pools = []
     for n in c['pools']:
@@ -588,7 +591,7 @@ def token():
     try:
         with open(_path('smak_token.txt'), encoding='utf-8') as f:
             return f.read().strip()
-    except OSError:
+    except (OSError, ValueError):              # нет файла или он повреждён: считаем, что токена нет
         return ''
 
 
@@ -847,6 +850,18 @@ def step_addresses(c):
                 break                              # дальше смысла нет: ящиков нет у всех
 
 
+def ready_interval(o, c, nowt):
+    """Как часто смотреть чат заказа: после адреса часто (ready_poll_sec), потом реже, покупатель обычно пишет в первые минуты."""
+    try:
+        start = datetime.datetime.fromisoformat(o.get('ready_fast_from') or o.get('addr_sent_at') or o['found_at'])
+    except ValueError:
+        return c['ready_poll_sec']
+    age = (nowt - start).total_seconds()
+    if age < 900:
+        return c['ready_poll_sec']
+    return max(c['ready_poll_sec'], 30 if age < 7200 else 120)
+
+
 def step_ready(c):
     if not c['auto_link']:
         return
@@ -863,7 +878,7 @@ def step_ready(c):
             upd(o['id'], state='expired', note='покупатель не написал команду за ' + str(c['wait_hours']) + ' ч')
             continue
         last = o.get('ready_checked_at')
-        if last and (nowt - datetime.datetime.fromisoformat(last)).total_seconds() < c['ready_poll_sec']:
+        if last and (nowt - datetime.datetime.fromisoformat(last)).total_seconds() < ready_interval(o, c, nowt):
             continue
         upd(o['id'], ready_checked_at=now_iso())
         try:
@@ -1003,7 +1018,7 @@ def deliver(oid, c):
             upd(oid, state='link_sent', note='')
             return
         # часть почт без письма: покупатель вводит их заново и снова пишет команду (ждём только недостающие)
-        upd(oid, state='addr_sent', note='письмо не пришло или просрочено: ' + ', '.join(left), ready_checked_at=now_iso(), **_new_baseline(oid))
+        upd(oid, state='addr_sent', note='письмо не пришло или просрочено: ' + ', '.join(left), ready_checked_at=now_iso(), ready_fast_from=now_iso(), **_new_baseline(oid))
         for e, k in outcome.items():
             if k not in ('timeout', 'expired'):
                 continue
@@ -1093,7 +1108,7 @@ def send_pending(oid, c):
     if not left:
         upd(oid, state='link_sent', note='')
     else:
-        upd(oid, state='addr_sent', note='часть писем не получена: ' + ', '.join(left), ready_checked_at=now_iso(), **_new_baseline(oid))
+        upd(oid, state='addr_sent', note='часть писем не получена: ' + ', '.join(left), ready_checked_at=now_iso(), ready_fast_from=now_iso(), **_new_baseline(oid))
 
 
 def retry_send(oid, c):
@@ -1164,7 +1179,7 @@ FIELDS = [
     ('orders_poll_sec', 'Как часто проверять новые заказы, секунд (от 15)', 'int', 'Плагин сам читает страницу «Мои заказы». Чаще проверка, быстрее адрес после оплаты; слишком часто нагружает аккаунт.', 15, 600),
     ('link_pattern', 'Какую ссылку искать (стандартно): часть адреса или регулярное выражение', 'text', 'Например: magic-link. Для отдельного лота ссылку можно задать в блоке «Что искать в письме» ниже. По умолчанию ищет «magic-link» в адресе: сверьте с реальным письмом платформы.', None, None),
     ('max_per_tick', 'Адресов за одну проверку', 'int', '', 1, 20),
-    ('ready_poll_sec', 'Как часто смотреть чат заказа, секунд', 'int', 'Как быстро плагин заметит команду покупателя.', 10, 600),
+    ('ready_poll_sec', 'Как часто смотреть чат заказа, секунд', 'int', 'Как быстро плагин заметит команду покупателя. Так часто чат смотрится первые 15 минут после адреса, потом реже (30 с, через 2 часа 120 с), чтобы не нагружать аккаунт.', 3, 600),
     ('wait_hours', 'Ждать «готово» не дольше, часов', 'int', '', 1, 48),
     ('pool_low', 'Предупреждать, когда почт осталось не больше', 'int', '', 0, 1000),
     ('address_text', 'Текст с почтой и инструкцией ({order}, {email}, {item}, {cmd})', 'longtext', '', None, None),
@@ -1782,7 +1797,7 @@ def register(api):
     global A
     A = api
     api.on_orders(on_orders)
-    api.every(0.25, tick, 'выдача адресов, ссылок и кодов')       # раз в 15 с (в старом app.py не чаще раза в минуту)
+    api.every(0.05, tick, 'выдача адресов, ссылок и кодов')       # раз в 3 с (со старым app.py не чаще раза в 15–20 с)
     api.panel(panel)
     api.action('save_settings', a_save_settings)
     api.action('set_token', a_set_token)

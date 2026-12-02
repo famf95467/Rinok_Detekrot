@@ -118,7 +118,7 @@ class Pool:
     def read_pool(self) -> list:
         """[(email, password), ...] из txt. Файл читается заново при каждом вызове."""
         try:
-            with open(self.pool_file, encoding="utf-8-sig") as f:
+            with open(self.pool_file, encoding="utf-8-sig", errors="replace") as f:     # битый байт не роняет панель
                 lines = f.read().splitlines()
         except OSError as e:
             raise PoolError(f"Не удалось прочитать {self.pool_file}: {e}") from e
