@@ -7466,7 +7466,7 @@ def h_security_ack(_b=None):
 #     api.log(text)                              журнал плагина (plugins_data/<id>/log.csv; ссылки, пароли и токены писать нельзя)
 #     api.notify(text)                           оповещение в Telegram (событие «Сообщения плагинов»)
 #     api.on_orders(fn)                          fn(rows, now): новые строки страницы /orders/trade (из conf_sync, без запросов к сайту)
-#     api.every(minutes, fn, name)               фоновое задание, не чаще раза в 15 секунд (minutes >= 0.25); запускается только если плагин включён
+#     api.every(minutes, fn, name)               фоновое задание, не чаще раза в 3 секунды (minutes >= 0.05); запускается только если плагин включён
 #     api.account(fn, urgent=False)              fn() внутри guarded с низким приоритетом: общий замок, паузы PACE, блокировка при капче;
 #                                                urgent=True: приоритет как у владельца (для сообщений покупателю)
 #     api.orders()                               строки страницы /orders/trade (один запрос; только внутри api.account)
@@ -7518,9 +7518,9 @@ class PluginApi:
     def log_tail(self, n=40):
         path = os.path.join(self.data_dir, 'log.csv')
         try:
-            with open(path, encoding='utf-8-sig', newline='') as fh:
+            with open(path, encoding='utf-8-sig', errors='replace', newline='') as fh:     # битый байт в журнале не должен ронять панель
                 rows = list(csv.reader(fh, delimiter=';'))[1:]
-        except OSError:
+        except (OSError, csv.Error):
             return []
         return [{'time': r[0], 'ok': r[1] == 'ок', 'text': r[2]} for r in rows[-n:] if len(r) >= 3][::-1]
 
@@ -7532,7 +7532,7 @@ class PluginApi:
         self.order_handlers.append(fn)
 
     def every(self, minutes, fn, name):
-        self.jobs.append({'minutes': max(0.25, float(minutes)), 'fn': fn, 'name': str(name), 'last': 0.0})   # не чаще раза в 15 с
+        self.jobs.append({'minutes': max(0.05, float(minutes)), 'fn': fn, 'name': str(name), 'last': 0.0})   # не чаще раза в 3 с
 
     def panel(self, fn):
         self.panel_fn = fn
@@ -7688,7 +7688,7 @@ def plugins_loop():
                         traceback.print_exc()
         except Exception:
             traceback.print_exc()
-        time.sleep(5)
+        time.sleep(1)                              # было 5: из-за этого задание «раз в 15 с» шло раз в 15–20 с
 
 
 def pl_get(pid):
