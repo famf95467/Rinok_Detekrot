@@ -46,7 +46,7 @@ except ImportError:
 
 
 # ===== 1. Пути, константы, утилиты =====================================================================
-VERSION = '1.20.1'
+VERSION = '1.20.2'
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -1314,14 +1314,66 @@ def trim_logs():
             pass
 
 
+def _tree_size(path):
+    """(байт, файлов) для файла или папки."""
+    total = n = 0
+    try:
+        if os.path.isfile(path):
+            return os.path.getsize(path), 1
+        for root, _d, files in os.walk(path):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                    n += 1
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return total, n
+
+
+def disk_report(tag):
+    """Печатает в лог (Railway Deploy Logs), чем занят том: размер каждой записи в DATA_DIR, самые большие файлы pages/ и backups/."""
+    try:
+        rows = []
+        for name in os.listdir(DATA_DIR):
+            sz, cnt = _tree_size(os.path.join(DATA_DIR, name))
+            rows.append((sz, cnt, name))
+        rows.sort(reverse=True)
+        try:
+            du = shutil.disk_usage(DATA_DIR)
+            head = f'занято {(du.total - du.free) // 1048576} МБ из {du.total // 1048576} МБ, свободно {du.free // 1048576} МБ'
+        except OSError:
+            head = ''
+        print(f'[диск {tag}] {head}; всего файлов данных {sum(r[0] for r in rows) // 1048576} МБ')
+        for sz, cnt, name in rows[:25]:
+            print(f'[диск {tag}]   {sz / 1048576:8.2f} МБ  {cnt:6d} шт  {name}')
+        for sub in ('pages', 'backups'):
+            d = os.path.join(DATA_DIR, sub)
+            if os.path.isdir(d):
+                fl = []
+                for name in os.listdir(d):
+                    try:
+                        fl.append((os.path.getsize(os.path.join(d, name)), name))
+                    except OSError:
+                        pass
+                fl.sort(reverse=True)
+                for sz, name in fl[:8]:
+                    print(f'[диск {tag}]   {sub}/{name}  {sz / 1048576:.2f} МБ')
+    except Exception as e:
+        print(f'[диск {tag}] не удалось посчитать: {type(e).__name__}: {e}')
+
+
 def housekeeping():
     """Очистка тома: старые страницы категории (данные уже в history/*.csv) и разросшиеся журналы. Запуск: при старте и раз в час."""
+    disk_report('до очистки')
     try:
         with INDEX_LOCK:
             prune_pages(read_index())
     except Exception:
         pass
     trim_logs()
+    disk_report('после очистки')
 
 
 def ensure_index():
