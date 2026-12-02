@@ -46,7 +46,7 @@ except ImportError:
 
 
 # ===== 1. Пути, константы, утилиты =====================================================================
-VERSION = '1.20.0'
+VERSION = '1.20.1'
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -1262,6 +1262,68 @@ def index_snapshot(snap, rh):
             'правила': rh, 'ошибка': ''}
 
 
+KEEP_PAGES = 1                      # сколько последних страниц категории оставлять на диске (данные снимков живут в history/*.csv)
+
+
+def prune_pages(idx):
+    """Экономия тома: тяжёлые страницы pages/kategoriya_*.htm удаляются, когда по ним уже записаны history/lots_*.csv и
+    sellers_*.csv и запись в index.csv без ошибки. Последние KEEP_PAGES страниц остаются (вкладка лотов, пересчёт по новым
+    правилам). Страницы моложе 10 минут не трогаем. Старые _stop_*/_spy_profile_* (старше 7 дней) тоже удаляются."""
+    now = time.time()
+    try:
+        for n, snap in enumerate(list_snapshots()):             # новые первыми
+            if n < KEEP_PAGES:
+                continue
+            stem = snap['name'][:-4]
+            e = idx.get(stem)
+            if not e or e.get('ошибка'):
+                continue
+            if not all(os.path.exists(os.path.join(HISTORY, f'{k}_{stem}.csv')) for k in ('lots', 'sellers')):
+                continue
+            if now - os.path.getmtime(snap['path']) < 600:
+                continue
+            os.remove(snap['path'])
+        for name in os.listdir(PAGES):
+            if name.startswith(('_stop_', '_spy_profile_')):
+                p = os.path.join(PAGES, name)
+                if os.path.isfile(p) and now - os.path.getmtime(p) > 7 * 86400:
+                    os.remove(p)
+    except OSError:
+        pass
+
+
+LOG_TRIM_BYTES = 1024 * 1024        # журнал больше этого размера обрезается...
+LOG_TRIM_KEEP = 3000                # ...до последних столько строк (заголовок сохраняется)
+
+
+def trim_logs():
+    """Журналы только дописываются и сами не чистятся: обрезаем до последних LOG_TRIM_KEEP строк, когда файл вырос."""
+    for path in (AUTO_LOG, MANAGE_LOG, AP_LOG):
+        try:
+            if not os.path.isfile(path) or os.path.getsize(path) < LOG_TRIM_BYTES:
+                continue
+            with open(path, encoding='utf-8-sig', newline='') as f:
+                rows = list(csv.reader(f, delimiter=';'))
+            if len(rows) <= LOG_TRIM_KEEP + 1:
+                continue
+            tmp = path + '.tmp'
+            with open(tmp, 'w', encoding='utf-8-sig', newline='') as f:
+                csv.writer(f, delimiter=';').writerows([rows[0]] + rows[-LOG_TRIM_KEEP:])
+            os.replace(tmp, path)
+        except (OSError, csv.Error):
+            pass
+
+
+def housekeeping():
+    """Очистка тома: старые страницы категории (данные уже в history/*.csv) и разросшиеся журналы. Запуск: при старте и раз в час."""
+    try:
+        with INDEX_LOCK:
+            prune_pages(read_index())
+    except Exception:
+        pass
+    trim_logs()
+
+
 def ensure_index():
     """Каждая страница из pages попадает в историю. Заново читается только новая, изменившаяся или
     разобранная по старым правилам (смена правил в разделе 2)."""
@@ -1285,6 +1347,7 @@ def ensure_index():
             changed = True
         if changed:
             write_csv_atomic(INDEX, INDEX_COLS, [idx[k] for k in sorted(idx)])
+        prune_pages(idx)
         return idx
 
 
@@ -7141,8 +7204,8 @@ ROUTES_STATV1 = {'GET': {}, 'POST': {
 # раз в сутки (auto_), перед каждым импортом (before_import_), по кнопке (manual_). Защита от порчи файлов и
 # неудачного импорта; от потери тома защищает только скачанная копия или бэкап тома в Railway.
 BACKUP_DIR = os.path.join(DATA_DIR, 'backups')
-BACKUP_KEEP = {'auto_': 7, 'manual_': 5, 'before_import_': 3, 'before_update_': 3}
-BACKUP_MIN_FREE = 300 * 1024 * 1024
+BACKUP_KEEP = {'auto_': 3, 'manual_': 2, 'before_import_': 2, 'before_update_': 2}   # 1.20.1: было 7/5/3/3 (копии занимали том)
+BACKUP_MIN_FREE = 100 * 1024 * 1024                  # 1.20.1: было 300 МБ, на томе 500 МБ копии не делались бы вообще
 BACKUP_LOCK = threading.Lock()
 BACKUP_NAME = re.compile(r'(auto|manual|before_import|before_update)_[0-9_\-]{8,20}\.zip')
 BACKUP_DIRS = ('history', 'reports', 'tickets', 'pages_own', 'out')
@@ -7233,6 +7296,7 @@ def backup_daily():
 def backup_loop():
     time.sleep(180)                       # дать программе запуститься; дальше проверка раз в час
     while True:
+        housekeeping()                    # 1.20.1: сначала чистим том, затем копия
         try:
             backup_daily()
         except Exception as e:
@@ -8054,6 +8118,7 @@ def cmd_serve():
         migrate_1_17_0()
     except Exception:
         traceback.print_exc()
+    housekeeping()                                          # 1.20.1: освободить место на томе (страницы, журналы) до запуска циклов
     threading.Thread(target=auto_loop, daemon=True).start()   # вход по ключу из переменной делает цикл автопилота
     threading.Thread(target=ap_loop, daemon=True).start()
     threading.Thread(target=backup_loop, daemon=True).start()
