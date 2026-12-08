@@ -31,6 +31,7 @@ orders_poll_sec секунд читает страницу заказов (ра�
 lots_cache.json (список ваших лотов), clean_state.json, log.csv.
 """
 import datetime, hashlib, imaplib, inspect, json, os, re, threading, time
+import urllib.error, urllib.request
 from email import message_from_bytes
 from email.header import decode_header, make_header
 from email.utils import parsedate_to_datetime
@@ -68,6 +69,10 @@ class MailTimeout(MailError):
 
 class MailExpired(MailTimeout):
     """Нужное письмо было, но оно старше допустимого возраста (просрочено), свежего так и не пришло."""
+
+
+class WorkerError(MailError):
+    """Внешний сервис (наш VPS), который получает ссылку через браузер, не ответил или сообщил об ошибке."""
 
 
 def link_regex(value):
@@ -284,6 +289,9 @@ DEFAULTS = {
     'auto_send': False,            # сам отправлять адрес покупателю
     'auto_link': False,            # сам ждать письмо и отправлять ссылку, когда покупатель написал «готово»
     'ready_cmd': '!ссылка',        # команда покупателя (можно несколько через запятую); сообщение должно НАЧИНАТЬСЯ с неё
+    'link_worker_url': '',         # адрес сервиса на VPS, который получает ссылку через браузер (http://IP:порт)
+    'instant_link_timeout': 120,   # сколько секунд ждать ответ от внешнего сервиса на ОДНУ почту
+    'instant_link_poll_sec': 3,    # как часто спрашивать у сервиса, готова ли ссылка
     'max_age_hours': 24,           # заказы старше не берутся
     'max_links': 3,                # попыток получить ссылку на заказ
     'link_timeout': 300,           # сколько секунд ждать письмо
@@ -307,15 +315,18 @@ DEFAULTS = {
                      'запросите новое письмо и снова напишите {cmd}.'),
     'multi_text': ('В заказе почт: {count}. Введите каждую на сайте и запросите письма, затем напишите {cmd}: '
                    'я пришлю письмо от каждой почты с пометкой, от какой оно.'),
+    'instant_text': ('Заказ #{order} оформляется автоматически.\nТовар: {item}\n'
+                     'Ссылка для входа придёт сюда в течение нескольких минут: ничего вводить на сайте не нужно.'),
     'pools': ['main'],             # имена пулов почт; main = прежний mailboxes.txt
     'profiles': {},                # имя профиля -> {поле: значение} (только поля, отличающиеся от стандартных)
     'lot_rules': {},               # название лота (в нижнем регистре) -> {'pool', 'profile', 'send_link', 'send_code', 'link_pattern', 'code_pattern'}
 }
-PROFILE_KEYS = ('address_text', 'link_text', 'code_text', 'nolink_text', 'ready_cmd', 'link_pattern')
+PROFILE_KEYS = ('address_text', 'link_text', 'code_text', 'nolink_text', 'instant_text', 'ready_cmd', 'link_pattern')
 POOL_NAME_RE = re.compile(r'[\w-]{1,24}')
 MAX_POOLS, MAX_PROFILES = 20, 20
 TEXT_VARS = {'address_text': ('order', 'email', 'cmd', 'item'), 'link_text': ('order', 'link', 'email'), 'code_text': ('order', 'code', 'email'),
-             'nolink_text': ('order', 'cmd', 'email'), 'expired_text': ('order', 'cmd', 'email'), 'multi_text': ('order', 'count', 'cmd')}
+             'nolink_text': ('order', 'cmd', 'email'), 'expired_text': ('order', 'cmd', 'email'), 'multi_text': ('order', 'count', 'cmd'),
+             'instant_text': ('order', 'item')}
 MAX_MAILS = 5                                   # сколько почт можно выдавать на одну штуку заказа
 MAX_TOTAL_MAILS = 10                            # всего на один заказ (штук × почт на штуку); больше: заказ уходит на ручной разбор
 OLD_TEXTS = {    # прежние стандартные тексты: если они так и стоят в настройках, заменяются новыми
@@ -331,7 +342,7 @@ OLD_TEXTS = {    # прежние стандартные тексты: если 
 }
 MB_LOCK = threading.RLock()                     # изменения mailboxes.txt
 STATES = {'new': 'ждёт адреса', 'no_mailbox': 'нет свободных почт', 'sending_addr': 'адрес отправляется',
-          'addr_sent': 'адрес отправлен, ждём «готово»', 'link_queue': 'в очереди на ссылку',
+          'addr_sent': 'адрес отправлен, ждём «готово»', 'instant_queued': 'ссылка оформляется автоматически', 'link_queue': 'в очереди на ссылку',
           'link_working': 'ждём письмо', 'link_sending': 'ссылка отправляется', 'link_send_failed': 'ссылку не удалось отправить',
           'link_sent': 'ссылка/код отправлены', 'link_limit': 'лимит ссылок исчерпан', 'link_lost': 'письмо прочитано, ссылка потеряна',
           'unclear': 'исход отправки неясен', 'failed': 'ошибка', 'expired': 'просрочен', 'skipped': 'пропущен (старый)'}
@@ -504,7 +515,8 @@ def lot_opts(c, lot):
     m = r.get('mails')
     mails = m if isinstance(m, int) and not isinstance(m, bool) and 1 <= m <= MAX_MAILS else 1
     return {'send_link': send_link, 'send_code': send_code, 'mails': mails, 'own_link': bool(own), 'link_pattern': own or prof['link_pattern'],
-            'code_pattern': str(r.get('code_pattern') or '') if isinstance(r.get('code_pattern'), str) else ''}
+            'code_pattern': str(r.get('code_pattern') or '') if isinstance(r.get('code_pattern'), str) else '',
+            'instant_link': bool(r.get('instant_link')) if isinstance(r.get('instant_link'), bool) else False}
 
 
 def what_text(o):
@@ -592,6 +604,17 @@ def token():
         with open(_path('smak_token.txt'), encoding='utf-8') as f:
             return f.read().strip()
     except (OSError, ValueError):              # нет файла или он повреждён: считаем, что токена нет
+        return ''
+
+
+def link_worker_key():
+    t = os.environ.get('SMAK_LINK_WORKER_KEY', '').strip()
+    if t:
+        return t
+    try:
+        with open(_path('link_worker_key.txt'), encoding='utf-8') as f:
+            return f.read().strip()
+    except (OSError, ValueError):
         return ''
 
 
@@ -757,8 +780,9 @@ def issue_address(oid, manual=False):
         upd(oid, note='не задан токен SmakMail')
         raise_user('Не задан токен SmakMail.')
     pname = order_pool(o)
+    opts = lot_opts(c, order_lot(o))
     qty = o['qty'] if isinstance(o.get('qty'), int) and o['qty'] >= 1 else 1
-    n = lot_opts(c, order_lot(o))['mails'] * qty
+    n = opts['mails'] * qty
     if n > MAX_TOTAL_MAILS:
         upd(oid, state='failed', note=f'нужно почт: {n} (штук {qty}), больше лимита {MAX_TOTAL_MAILS}: выдайте вручную')
         A.notify(f'заказ #{oid}: нужно почт {n} (штук в заказе {qty}), это больше лимита {MAX_TOTAL_MAILS}. Выдайте вручную.')
@@ -789,9 +813,12 @@ def issue_address(oid, manual=False):
         cnt, last, _n = buyer_snapshot(node)
         upd(oid, state='sending_addr', email=taken[0], emails=list(taken), done=[], pool=pname, base_count=cnt, base_hash=last, note='')
         state['sent_journal'] = True                     # с этого момента исход неясен, если связь оборвётся
-        text = render(c['address_text'], order=oid, email=mail_block(taken), cmd=commands(c)[0], item=o.get('title', ''))
-        if len(taken) > 1:
-            text += '\n' + render(c['multi_text'], order=oid, count=len(taken), cmd=commands(c)[0])
+        if opts['instant_link']:
+            text = render(c['instant_text'], order=oid, item=o.get('title', ''))
+        else:
+            text = render(c['address_text'], order=oid, email=mail_block(taken), cmd=commands(c)[0], item=o.get('title', ''))
+            if len(taken) > 1:
+                text += '\n' + render(c['multi_text'], order=oid, count=len(taken), cmd=commands(c)[0])
         return A.chat_send(node, text)
 
     try:
@@ -813,6 +840,10 @@ def issue_address(oid, manual=False):
         upd(oid, state='new' if k < ADDR_RETRIES else 'failed', attempts=k, email='', emails=[], note='сайт не принял сообщение: ' + res['error_site'][:120])
         A.log(f'заказ #{oid}: сайт не принял сообщение с адресом, ящики возвращены', ok=False)
         raise_user('Сайт не принял сообщение: ' + res['error_site'])
+    if opts['instant_link']:
+        upd(oid, state='instant_queued', addr_sent_at=now_iso(), links_requested=0, note='')
+        A.log(f'заказ #{oid}: почта выдана, ссылка будет получена автоматически' + (f' (почт: {len(taken)})' if len(taken) > 1 else ''))
+        return 'Почта выдана, ссылка будет получена автоматически.'
     upd(oid, state='addr_sent', addr_sent_at=now_iso(), note='')
     A.log(f'заказ #{oid}: адрес отправлен покупателю' + (f' (почт: {len(taken)})' if len(taken) > 1 else ''))
     return 'Адрес отправлен.'
@@ -900,6 +931,68 @@ def queue_link(oid, c, manual=False):
         raise_user('Ссылку по этому заказу можно запросить только после отправки адреса, и не дважды одновременно.')
 
 
+# ---------------------------------------------------------------- мгновенная ссылка через внешний сервис (VPS)
+def worker_submit(url, api_key, email_addr, password, link_pattern):
+    """Просит внешний сервис начать получать ссылку для одной почты. Возвращает job_id."""
+    body = json.dumps({'email': email_addr, 'password': password, 'link_pattern': link_pattern}).encode('utf-8')
+    req = urllib.request.Request(url.rstrip('/') + '/jobs', data=body, method='POST',
+                                  headers={'Content-Type': 'application/json', 'X-API-Key': api_key})
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            data = json.loads(resp.read().decode('utf-8'))
+    except urllib.error.HTTPError as e:
+        try:
+            msg = json.loads(e.read().decode('utf-8', 'replace')).get('error')
+        except Exception:
+            msg = None
+        raise WorkerError(msg or f'сервис ответил {e.code}')
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+        raise WorkerError(f'сервис недоступен: {type(e).__name__}')
+    job_id = data.get('job_id')
+    if not job_id:
+        raise WorkerError('сервис не вернул номер задачи')
+    return job_id
+
+
+def worker_poll(url, api_key, job_id, timeout, poll_sec):
+    """Спрашивает у сервиса результат задачи, пока не будет готово, ошибка или не кончится время."""
+    deadline = time.monotonic() + max(5, timeout)
+    get_url = url.rstrip('/') + '/jobs/' + job_id
+    while True:
+        req = urllib.request.Request(get_url, method='GET', headers={'X-API-Key': api_key})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                data = json.loads(resp.read().decode('utf-8'))
+        except urllib.error.HTTPError as e:
+            try:
+                msg = json.loads(e.read().decode('utf-8', 'replace')).get('error')
+            except Exception:
+                msg = None
+            raise WorkerError(msg or f'сервис ответил {e.code}')
+        except (urllib.error.URLError, TimeoutError, OSError, ValueError) as e:
+            raise WorkerError(f'сервис недоступен: {type(e).__name__}')
+        status = data.get('status')
+        if status == 'done':
+            link = data.get('link')
+            if not link:
+                raise WorkerError('сервис сообщил «готово», но без ссылки')
+            return link
+        if status == 'error':
+            raise WorkerError(str(data.get('error') or 'ошибка на сервисе')[:200])
+        if time.monotonic() >= deadline:
+            raise MailTimeout(f'внешний сервис не ответил за {timeout:.0f} с')
+        time.sleep(max(1, poll_sec))
+
+
+def fetch_link_via_worker(c, email_addr, password, link_pattern):
+    url = str(c.get('link_worker_url') or '').strip()
+    if not url:
+        raise WorkerError('адрес внешнего сервиса (link_worker_url) не задан в настройках')
+    key = link_worker_key()
+    job_id = worker_submit(url, key, email_addr, password, link_pattern)
+    return worker_poll(url, key, job_id, c['instant_link_timeout'], c['instant_link_poll_sec'])
+
+
 # ---------------------------------------------------------------- ссылка
 def imap_budget_ok(c, boxes=1):
     """На ожидание письма уходит одно подключение (+ запас на переподключение); лимит SmakMail считается по новым подключениям."""
@@ -907,6 +1000,94 @@ def imap_budget_ok(c, boxes=1):
     IMAP_LOG[:] = [x for x in IMAP_LOG if t - x < IMAP_WINDOW]
     need = 2 * max(1, boxes)
     return len(IMAP_LOG) + need <= IMAP_BUDGET, need
+
+
+def step_instant_links(c):
+    """Заказы лотов с «Отправлять ссылку сразу»: почта уже выдана, ждём не команду покупателя, а ответ внешнего сервиса."""
+    d = db()
+    ready = [o for o in d['orders'].values() if o['state'] == 'instant_queued']
+    for o in ready:
+        if len(LINK_ACTIVE) >= c['link_parallel']:
+            return                                  # делим общий предел параллельности с обычной выдачей ссылок
+        if not claim(o['id'], ('instant_queued',), 'link_working'):
+            continue
+        LINK_ACTIVE.add(o['id'])
+        threading.Thread(target=deliver_instant, args=(o['id'], c), daemon=True).start()
+
+
+def deliver_instant(oid, c):
+    """Как deliver(), но вместо писем от покупателя сам входит на сайт через внешний сервис (link_worker_url)
+    и получает ссылку. Код в письме в этом режиме не ищется (сервис возвращает только ссылку)."""
+    A.as_background()
+    try:
+        o0 = get(oid)
+        cc = order_cfg(o0, c)
+        opts = lot_opts(c, order_lot(o0))
+        if opts['send_code']:
+            warn_once('instant_no_code', 'Лот с «Отправлять ссылку сразу» не умеет присылать код: в этом режиме код из письма не ищется.', hours=24)
+        P = pool(order_pool(o0, c))
+        done = set(o0.get('done') or [])
+        boxes = [(e, P.password_for(e)) for e in order_emails(o0) if e not in done]
+        if not boxes or not all(pw for _e, pw in boxes):
+            upd(oid, state='failed', note='для заказа нет ящика или пароля в списке почт')
+            A.notify(f'заказ #{oid}: для ящика не найден пароль в списке почт.')
+            return
+        outcome, send_err = {}, {}
+
+        def one(email_addr, password):
+            A.as_background()
+            try:
+                link = fetch_link_via_worker(c, email_addr, password, opts['link_pattern'])
+            except MailTimeout:
+                outcome[email_addr] = 'timeout'
+                A.log(f'заказ #{oid}: внешний сервис не ответил за {c["instant_link_timeout"]} с')
+                return
+            except WorkerError as e:
+                outcome[email_addr] = 'worker'
+                A.log(f'заказ #{oid}: внешний сервис: {str(e)[:150]}', ok=False)
+                return
+            except Exception as e:
+                outcome[email_addr] = 'error'
+                A.log(f'заказ #{oid}: ошибка автоматической выдачи ссылки: {type(e).__name__}', ok=False)
+                return
+            with STATE_LOCK:
+                PENDING_LINKS.setdefault(oid, {})[email_addr] = {'link': link, 'code': None}
+            outcome[email_addr] = 'found'
+            err = send_one(oid, email_addr, cc)
+            if err:
+                send_err[email_addr] = err
+
+        threads = [threading.Thread(target=one, args=b, daemon=True) for b in boxes]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        kinds = set(outcome.values())
+        if 'error' in kinds:
+            upd(oid, state='failed', note='ошибка автоматической выдачи ссылки')
+            return
+        if PENDING_LINKS.get(oid):
+            send_failed(oid, next(iter(send_err.values()), 'ошибка отправки'))
+            return
+        o = get(oid)
+        left = [e for e in order_emails(o) if e not in (o.get('done') or [])]
+        if not left:
+            upd(oid, state='link_sent', note='')
+            return
+        # оставшиеся почты не ответили вовремя или сервис был недоступен: пробуем ещё раз автоматически
+        n = int(o.get('links_requested', 0)) + 1
+        if n >= c['max_links']:
+            upd(oid, state='link_limit', links_requested=n, note=f'не удалось получить ссылку за {n} попыток')
+            A.notify(f'заказ #{oid}: автоматически не удалось получить ссылку ({n} попыток). Проверьте внешний сервис и сайт платформы вручную.')
+        else:
+            upd(oid, state='instant_queued', links_requested=n,
+                note='повтор: ' + ', '.join(f'{e} ({outcome.get(e, "?")})' for e in left))
+    except Exception as e:
+        A.log(f'заказ #{oid}: ошибка автоматической выдачи ссылки: {type(e).__name__}', ok=False)
+        if get(oid) and get(oid)['state'] == 'link_working':
+            upd(oid, state='failed', note='ошибка: ' + type(e).__name__)
+    finally:
+        LINK_ACTIVE.discard(oid)
 
 
 def step_links(c):
@@ -1130,6 +1311,7 @@ def tick():
         poll_orders(c)
         step_addresses(c)
         step_ready(c)
+        step_instant_links(c)
         step_links(c)
         if time.monotonic() - HOUSE['t'] >= 60:                # уборка и проверка остатка почт: раз в минуту, не на каждом быстром тике
             HOUSE['t'] = time.monotonic()
@@ -1170,6 +1352,11 @@ FIELDS = [
     ('auto_send', 'Сам отправлять адрес покупателю', 'bool', 'Выключено: адрес выдаёте кнопкой в таблице заказов.', None, None),
     ('auto_link', 'Сам отправлять ссылку/код, когда покупатель написал команду', 'bool', 'Выключено: ссылку берёте кнопкой в таблице заказов.', None, None),
     ('ready_cmd', 'Команда, по которой присылать ссылку', 'text', 'По умолчанию !ссылка. Можно несколько через запятую (например: !ссылка, !link). Сообщение покупателя должно начинаться с команды, регистр не важен.', None, None),
+    ('link_worker_url', 'Адрес сервиса для мгновенной ссылки (наш VPS)', 'text',
+     'Если задан и у лота включено «Отправлять ссылку сразу» ниже — плагин сам входит на сайт через внешний сервис и шлёт ссылку, не дожидаясь покупателя. Например: http://123.45.67.89:8765', None, None),
+    ('instant_link_timeout', 'Ждать ответ от внешнего сервиса, секунд (на одну почту)', 'int',
+     'Не ответил за это время — попытка считается неудачной (см. «Попыток получить ссылку на заказ»).', 30, 300),
+    ('instant_link_poll_sec', 'Спрашивать у сервиса готовность каждые, секунд', 'int', '', 1, 30),
     ('max_age_hours', 'Брать заказы не старше, часов', 'int', '', 1, 168),
     ('max_links', 'Попыток получить ссылку на заказ', 'int', '', 1, 10),
     ('link_timeout', 'Ждать письмо, секунд', 'int', 'Сколько плагин ждёт письмо после команды покупателя. Не пришло: покупателю уйдёт текст «письмо не пришло».', 60, 900),
@@ -1183,6 +1370,7 @@ FIELDS = [
     ('wait_hours', 'Ждать «готово» не дольше, часов', 'int', '', 1, 48),
     ('pool_low', 'Предупреждать, когда почт осталось не больше', 'int', '', 0, 1000),
     ('address_text', 'Текст с почтой и инструкцией ({order}, {email}, {item}, {cmd})', 'longtext', '', None, None),
+    ('instant_text', 'Текст для мгновенной отправки ({order}, {item})', 'longtext', 'Показывается вместо обычной инструкции, когда у лота включено «Отправлять ссылку сразу».', None, None),
     ('link_text', 'Текст со ссылкой ({order}, {link}, {email})', 'longtext', '{email} это почта, из письма которой взята ссылка: нужна, когда в заказе несколько почт.', None, None),
     ('code_text', 'Текст с кодом ({order}, {code}, {email})', 'longtext', 'Уходит вместе с текстом со ссылкой, если для лота включена отправка кода.', None, None),
     ('nolink_text', 'Текст «письмо не пришло» ({order}, {cmd}, {email})', 'longtext', '', None, None),
@@ -1241,6 +1429,7 @@ def panel():
         stat.append([f'Пул «{n}» (лотов: {per_pool[n]})', pool_line(counts[n])])
     stat += [['Автовыдача адреса', 'включена' if c['auto_send'] else 'выключена (кнопками)'],
              ['Автовыдача ссылки', 'включена' if c['auto_link'] else 'выключена (кнопками)'],
+             ['Мгновенная ссылка (внешний сервис)', 'настроен' if str(c.get('link_worker_url') or '').strip() else 'не настроен'],
              ['Заказов в списке', len(orders)]]
     rows = []
     for o in orders[:40]:
@@ -1268,7 +1457,8 @@ def panel():
         rule_rows.append({'cells': [lot[:80],
                                     {'select': {'options': pool_opts, 'value': pn, 'action': 'set_lot_rule', 'data': {'lot': lot, 'kind': 'pool'}}},
                                     {'select': {'options': prof_opts, 'value': pr, 'action': 'set_lot_rule', 'data': {'lot': lot, 'kind': 'profile'}}},
-                                    what_text(lo), ('своя: ' if lo['own_link'] else 'общая: ') + lo['link_pattern'][:40] if lo['send_link'] else '—'],
+                                    what_text(lo), ('своя: ' if lo['own_link'] else 'общая: ') + lo['link_pattern'][:40] if lo['send_link'] else '—',
+                                    'да' if lo['instant_link'] else 'нет'],
                           'buttons': []})
     blocks = []
     for pn in sorted(c['profiles']):
@@ -1303,11 +1493,17 @@ def panel():
                  'min': None, 'max': None, 'value': str(r.get('link_pattern') or '')},
                 {'key': 'code_pattern', 'label': 'Как искать код (пусто: автоматически)', 'type': 'text',
                  'help': 'Регулярное выражение, код берётся из первой группы, например: код[^\\d]*(\\d{6}). Пусто: код ищется рядом со словами «код», «code», «verification».',
-                 'min': None, 'max': None, 'value': str(r.get('code_pattern') or '')}],
+                 'min': None, 'max': None, 'value': str(r.get('code_pattern') or '')},
+                {'key': 'instant_link', 'label': 'Отправлять ссылку сразу, без команды покупателя', 'type': 'bool',
+                 'help': 'Нужен настроенный «Адрес сервиса для мгновенной ссылки» в общих настройках. Плагин сам входит на сайт через внешний сервис и шлёт ссылку сразу после назначения почты; покупателю ничего вводить на сайте не нужно. Код в письме так получить нельзя — выключите «Искать и отправлять код».',
+                 'min': None, 'max': None, 'value': lo['instant_link']}],
             'buttons': []})
     forms = [
         {'title': 'Токен SmakMail API', 'help': 'Нужны права mail.read. Токен сохраняется в файл на сервере и обратно на экран не выводится. Если токен попадал в переписку, перевыпустите его.',
          'group': 'connect', 'action': 'set_token', 'kind': 'secret', 'label': 'Токен', 'button': 'Сохранить токен'},
+        {'title': 'Ключ внешнего сервиса (мгновенная ссылка)',
+         'help': 'Тот же ключ, что задан на VPS переменной SMAK_WORKER_API_KEY. Сохраняется в файл на сервере и обратно на экран не выводится.',
+         'group': 'connect', 'action': 'set_link_worker_key', 'kind': 'secret', 'label': 'Ключ', 'button': 'Сохранить ключ'},
         {'title': 'Новый пул почт', 'help': 'Пул это отдельный список ящиков. Лоты с одним и тем же пулом делят этот список между собой; лоты с разными пулами берут почты из разных списков. Имя: буквы, цифры, _ и -, до 24 знаков.',
          'group': 'newpool', 'action': 'add_pool', 'kind': 'text', 'label': 'Имя пула', 'button': 'Создать пул'},
         {'title': 'Новый профиль текстов', 'help': 'Профиль задаёт инструкцию покупателю, команду и шаблон ссылки для лота. Новый профиль сначала повторяет стандартные тексты. Имя: буквы, цифры, _ и -, до 24 знаков.',
@@ -1335,7 +1531,7 @@ def panel():
         'buttons': buttons,
         'tables': [
             {'title': 'Правила по лотам: пул почт и профиль текстов (выбор применяется сразу)',
-             'columns': ['Лот', 'Пул почт', 'Профиль текстов', 'Что присылать', 'Какая ссылка'], 'rows': rule_rows},
+             'columns': ['Лот', 'Пул почт', 'Профиль текстов', 'Что присылать', 'Какая ссылка', 'Сразу, без команды'], 'rows': rule_rows},
             {'title': 'Заказы (последние 40)', 'columns': ['Заказ', 'Лот', 'Оплачен', 'Почта', 'Пул', 'Состояние', 'Примечание'], 'rows': rows}],
     }
 
@@ -1360,6 +1556,11 @@ def clean_text(k, lb, v):
             if not w.startswith('!') or len(w) < 2 or len(w) > 30 or ' ' in w:
                 raise_user(f'Команда «{w}»: должна начинаться с «!», без пробелов, до 30 знаков (например !ссылка).')
         v = ', '.join(parts)
+    elif k == 'link_worker_url':
+        if v and not (v.startswith('http://') or v.startswith('https://')):
+            raise_user('Адрес сервиса должен начинаться с http:// или https://.')
+        if len(v) > 300:
+            raise_user('Адрес сервиса: не длиннее 300 символов.')
     elif len(v) > 300:
         raise_user(f'«{lb}»: не длиннее 300 символов.')
     return v
@@ -1414,6 +1615,15 @@ def a_set_token(b):
     secret_file('smak_token.txt', t)
     A.log('токен SmakMail сохранён')
     return {'note': 'Токен сохранён.'}
+
+
+def a_set_link_worker_key(b):
+    t = str(b.get('value', '')).strip()
+    if not SECRET_RE.fullmatch(t):
+        raise_user('Ключ выглядит неверно (пробелы или слишком короткий).')
+    secret_file('link_worker_key.txt', t)
+    A.log('ключ внешнего сервиса (мгновенная ссылка) сохранён')
+    return {'note': 'Ключ сохранён.'}
 
 
 # ---------------------------------------------------------------- лоты аккаунта
@@ -1750,6 +1960,13 @@ def a_save_lot_opts(b):
             raise_user('Галочки «ссылка» и «код»: нужно да/нет.')
     if not (b['send_link'] or b['send_code']):
         raise_user('Включите хотя бы одно: ссылку или код.')
+    instant = b.get('instant_link', lot_opts(c, lot)['instant_link'])
+    if not isinstance(instant, bool):
+        raise_user('«Отправлять ссылку сразу»: нужно да/нет.')
+    if instant and b['send_code']:
+        raise_user('«Отправлять ссылку сразу» не умеет искать код в письме: выключите код или эту настройку.')
+    if instant and not str(c.get('link_worker_url') or '').strip():
+        raise_user('Сначала укажите адрес внешнего сервиса в общих настройках плагина («Адрес сервиса для мгновенной ссылки»).')
     mails = b.get('mails', lot_opts(c, lot)['mails'])
     if isinstance(mails, bool) or not isinstance(mails, (int, float)) or not 1 <= mails <= MAX_MAILS:
         raise_user(f'Сколько почт на заказ: число от 1 до {MAX_MAILS}.')
@@ -1768,7 +1985,7 @@ def a_save_lot_opts(b):
             raise_user(f'Шаблон кода не разобран: {e}')
     rules = {k: dict(v) for k, v in c['lot_rules'].items()}
     r = rules.setdefault(norm_title(lot), {})
-    r['send_link'], r['send_code'], r['mails'] = b['send_link'], b['send_code'], int(mails)
+    r['send_link'], r['send_code'], r['mails'], r['instant_link'] = b['send_link'], b['send_code'], int(mails), instant
     for k, v in (('link_pattern', link_p), ('code_pattern', code_p)):
         if v:
             r[k] = v
@@ -1801,6 +2018,7 @@ def register(api):
     api.panel(panel)
     api.action('save_settings', a_save_settings)
     api.action('set_token', a_set_token)
+    api.action('set_link_worker_key', a_set_link_worker_key)
     api.action('save_mailboxes', a_save_mailboxes)
     api.action('refresh_lots', a_refresh_lots)
     api.action('clean_pool', a_clean_pool)
