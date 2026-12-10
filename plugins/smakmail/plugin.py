@@ -847,23 +847,32 @@ def instant_worker(oid, c):
             return
         cc = order_cfg(get(oid), c)
         cmd = commands(cc)[0]
-        if len(links) == 1:
-            text = render(cc['instant_text'], order=oid, link=links[0][1], email=links[0][0], cmd=cmd)
-        else:
-            text = '\n\n'.join(render(cc['instant_text'], order=oid, link=lnk, email=em, cmd=cmd)
-                                for em, lnk in links)
-        try:
-            res = acc(lambda: A.chat_send(A.buyer_node(get(oid)['buyer']), text))
-            err = res.get('error_site') or ''
-        except Exception as e:
-            err = str(e)[:120] or 'ошибка'
-        if err:
-            upd(oid, state='instant_failed', note='ссылки получены, но не ушли в чат: ' + err)
-            A.notify(f'заказ #{oid}: ссылки есть, но чат их не принял: {err}')
+        sent, chat_failed = [], []
+        for em, lnk in links:
+            text = render(cc['instant_text'], order=oid, link=lnk, email=em, cmd=cmd)
+            try:
+                res = acc(lambda: A.chat_send(A.buyer_node(get(oid)['buyer']), text))
+                err = res.get('error_site') or ''
+            except Exception as e:
+                err = str(e)[:120] or 'ошибка'
+            if err:
+                chat_failed.append((em, err))
+            else:
+                sent.append(em)
+                time.sleep(1.0)
+        if not sent:
+            err0 = chat_failed[0][1] if chat_failed else 'ошибка'
+            upd(oid, state='instant_failed', note='ссылки получены, но не ушли в чат: ' + err0)
+            A.notify(f'заказ #{oid}: ссылки есть, но чат их не принял: {err0}')
             return
-        upd(oid, state='link_sent', instant_sent_at=now_iso(), note=(', ссылок нет: ' + ', '.join(errors)) if errors else '')
+        note = ''
+        if chat_failed:
+            note = ', ссылок нет: ' + ', '.join(e for e, _ in chat_failed)
+        if errors:
+            note = (note + '; ссылок нет: ' + ', '.join(errors)) if note else ', ссылок нет: ' + ', '.join(errors)
+        upd(oid, state='link_sent', instant_sent_at=now_iso(), note=note)
         INSTANT_LAST[oid] = time.time()
-        A.log(f'заказ #{oid}: мгновенная отправка: ссылок {len(links)} из {len(boxes)}')
+        A.log(f'заказ #{oid}: мгновенная отправка: ссылок {len(sent)} из {len(boxes)}' + (f', чат не принял {len(chat_failed)}' if chat_failed else ''))
     except Exception as e:
         upd(oid, state='instant_failed', note='ошибка мгновенной отправки: ' + type(e).__name__)
         A.log(f'заказ #{oid}: ошибка мгновенной отправки: {type(e).__name__}', ok=False)
