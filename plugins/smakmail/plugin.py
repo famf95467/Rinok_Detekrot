@@ -917,6 +917,8 @@ def on_orders(rows, now):
             oid = str(r.get('id') or '').upper()
             if not oid or oid in d['orders'] or r.get('status') not in ('paid', 'closed', 'confirmed'):
                 continue
+            if r.get('status') == 'refund':
+                continue                                # возврат: заказ не обрабатываем вообще
             title = str(r.get('title') or '')
             lot = match_lot(title, c['lots'])
             if not lot:
@@ -1773,6 +1775,19 @@ def step_addresses(c):
                 break                              # дальше смысла нет: ящиков нет у всех
 
 
+def order_too_old(o, c, nowt):
+    """Заказ старше max_age_hours (по paid_at/found_at) — не обрабатывать: не спамить «просрочено» старым покупателям."""
+    for key in ('paid_at', 'found_at'):
+        v = o.get(key)
+        if not v:
+            continue
+        try:
+            return (nowt - datetime.datetime.fromisoformat(v)).total_seconds() > c['max_age_hours'] * 3600
+        except (ValueError, TypeError):
+            continue
+    return False
+
+
 def ready_interval(o, c, nowt):
     """Как часто смотреть чат заказа: после адреса часто (ready_poll_sec), потом реже, покупатель обычно пишет в первые минуты."""
     try:
@@ -1794,6 +1809,8 @@ def step_ready(c):
     for o in list(d['orders'].values()):
         if o['state'] not in ('addr_sent', 'link_sent', 'expired', 'link_lost', 'link_limit'):
             continue
+        if order_too_old(o, c, nowt):
+            continue                                      # заказ старше max_age_hours: не пишем покупателю «просрочено»
         if not c['auto_link'] and not instant_enabled(o, c):
             continue
         last = o.get('ready_checked_at')
