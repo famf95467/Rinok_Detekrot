@@ -92,9 +92,9 @@ function hmChart(sr){
   for(var k=0;k<=3;k++){var y=Y(step*k);
     s.appendChild(svg('line',{x1:L-8,x2:R,y1:y,y2:y,stroke:'rgba(255,255,255,.08)'}));
     s.appendChild(svg('text',{x:L-12,y:y+4,fill:'#9a9db3','font-size':10,'text-anchor':'end'},money(step*k)));}
-  s.appendChild(svg('polyline',{fill:'none',stroke:'#9a7df5','stroke-width':2.4,'stroke-linejoin':'round',points:daily.map(function(d,i){return X(i).toFixed(1)+','+Y(d.rev).toFixed(1);}).join(' ')}));
+  s.appendChild(svg('polyline',{fill:'none',stroke:'#5e6ad2','stroke-width':2.4,'stroke-linejoin':'round',points:daily.map(function(d,i){return X(i).toFixed(1)+','+Y(d.rev).toFixed(1);}).join(' ')}));
   daily.forEach(function(d,i){
-    var last=i===n-1,c=svg('circle',{cx:X(i).toFixed(1),cy:Y(d.rev).toFixed(1),r:last?3.6:7,fill:last?'#9a7df5':'transparent'});
+    var last=i===n-1,c=svg('circle',{cx:X(i).toFixed(1),cy:Y(d.rev).toFixed(1),r:last?3.6:7,fill:last?'#5e6ad2':'transparent'});
     c.appendChild(svg('title',{},hmDate('2000-'+d.date)+': '+money(d.rev)+' ₽, заказов '+d.n));s.appendChild(c);});
   [0,Math.floor((n-1)/2),n-1].forEach(function(i){s.appendChild(svg('text',{x:X(i),y:182,fill:'#9a9db3','font-size':10,'text-anchor':'middle'},hmDate('2000-'+daily[i].date)));});
   box.appendChild(s);
