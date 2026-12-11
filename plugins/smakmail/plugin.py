@@ -630,10 +630,22 @@ def profile_values(c, name):
     return v
 
 
+_TEMPLATE_WARNED = set()
+
+
 def order_cfg(o, c=None):
     """Настройки для заказа: общие, а тексты, команда и шаблон ссылки по профилю его лота."""
     c = dict(c or cfg())
     c.update(profile_values(c, rule_for(c, order_lot(o))[1]))
+    # защита: если instant-шаблон без {link}, покупатель не получит ссылку — возвращаем дефолт
+    lot_key = str(order_lot(o))
+    if lot_key not in _TEMPLATE_WARNED and '{link}' not in str(c.get('instant_text', '')):
+        _TEMPLATE_WARNED.add(lot_key)
+        try:
+            A.notify('Шаблон мгновенной выдачи для лота без {link}: покупатель не видел бы ссылку. Подставлен стандартный шаблон — поправьте instant_text в настройках плагина.')
+        except Exception:
+            pass
+        c['instant_text'] = DEFAULTS['instant_text']
     return c
 
 
