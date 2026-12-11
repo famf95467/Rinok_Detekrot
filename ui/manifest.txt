@@ -5,10 +5,6 @@ styles.css
 shell_body.html
 home.html
 spy.html
-marks.html
-prices.html
-data.html
-hist.html
 acc.html
 chat.html
 remind.html
@@ -20,11 +16,6 @@ plugins.html
 confirm.html
 review.html
 shell.js
-common_filters.js
-marks.js
-prices.js
-data.js
-hist.js
 acc.js
 needlogin.js
 chat.js
