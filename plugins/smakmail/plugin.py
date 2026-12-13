@@ -307,7 +307,7 @@ def wait_for_mail(login, password, want_link, want_code, link_re=None, code_re=N
 
 
 
-PLUGIN = {'id': 'smakmail', 'name': 'Почты SmakMail', 'tab': 'Почты', 'version': '1.7',
+PLUGIN = {'id': 'smakmail', 'name': 'Почты SmakMail', 'tab': 'Почты', 'version': '1.8',
           'description': 'Выдаёт покупателю адрес почты из вашего пула и присылает в чат ссылку и/или код из письма.'}
 
 DEFAULTS = {
@@ -342,13 +342,20 @@ DEFAULTS = {
     'pools': ['main'],             # имена пулов почт; main = прежний mailboxes.txt
     'profiles': {},                # имя профиля -> {поле: значение} (только поля, отличающиеся от стандартных)
     'lot_rules': {},               # название лота (в нижнем регистре) -> {'pool', 'profile', 'send_link', 'send_code', 'link_pattern', 'code_pattern'}
+    'review_reward_on': False,     # 1.8: награда за отзыв — бонусные почты покупателю за отзыв
+    'review_reward_stars': 5,      # награждать только отзывы с этой оценкой; 0 = любая оценка
+    'review_reward_count': 1,       # сколько бонусных почт за один отзыв
+    'review_reward_pool': '',      # пул бонусных почт; пусто = тот же пул, что у правила лота
+    'review_reward_text': ('Спасибо за отзыв! Награда по заказу #{order} — дополнительная почта:\n{email}\n'
+                           'Введите её на сайте платформы, как основную.'),
+    'review_poll_sec': 300,        # как часто читать ленту отзывов, секунд
 }
 PROFILE_KEYS = ('address_text', 'link_text', 'code_text', 'nolink_text', 'ready_cmd', 'link_pattern')
 POOL_NAME_RE = re.compile(r'[\w-]{1,24}')
 MAX_POOLS, MAX_PROFILES = 20, 20
 TEXT_VARS = {'address_text': ('order', 'email', 'cmd', 'item'), 'link_text': ('order', 'link', 'email'), 'code_text': ('order', 'code', 'email'),
              'nolink_text': ('order', 'cmd', 'email'), 'expired_text': ('order', 'cmd', 'email'), 'multi_text': ('order', 'count', 'cmd'),
-             'instant_text': ('order', 'link', 'email', 'cmd')}
+             'instant_text': ('order', 'link', 'email', 'cmd'), 'review_reward_text': ('order', 'email')}
 MAX_MAILS = 5                                   # сколько почт можно выдавать на одну штуку заказа
 MAX_TOTAL_MAILS = 10                            # всего на один заказ (штук × почт на штуку); больше: заказ уходит на ручной разбор
 OLD_TEXTS = {    # прежние стандартные тексты: если они так и стоят в настройках, заменяются новыми
@@ -717,7 +724,7 @@ def check_text(key, text):
     for v in re.findall(r'\{([^{}]*)\}', t):
         if v not in allowed:
             raise_user(f'В тексте «{key}» можно использовать только ' + ', '.join('{' + a + '}' for a in allowed) + f', а есть {{{v}}}.')
-    need = {'address_text': 'email', 'link_text': 'link', 'code_text': 'code'}.get(key)
+    need = {'address_text': 'email', 'link_text': 'link', 'code_text': 'code', 'review_reward_text': 'email'}.get(key)
     if need and '{' + need + '}' not in t:
         raise_user(f'В тексте «{key}» должно быть {{{need}}}: без него покупатель не получит нужное.')
     return t
@@ -1940,6 +1947,70 @@ def step_links(c):
         threading.Thread(target=deliver, args=(o['id'], c), daemon=True).start()
 
 
+# 1.8: награда за отзыв — бонусная почта покупателю, оставившему отзыв по заказу из списка плагина
+def step_review_rewards(c):
+    try:
+        if not c['review_reward_on']:
+            return
+        if not throttle('review_feed', max(30, int(c['review_poll_sec']))):
+            return
+        if not hasattr(A, 'my_reviews'):
+            warn_once('review_api', 'награда за отзыв: в app.py нет api.my_reviews — обновите app.py')
+            return
+        try:
+            reviews = acc(lambda: A.my_reviews())
+        except Exception:
+            warn_once('review_feed_err', 'награда за отзыв: не удалось прочитать ленту отзывов')
+            return
+        d = db()
+        miss = 0
+        done = set()                                  # заказы, обработанные в этом проходе (лента могла повторить заказ)
+        for r in reviews or []:
+            oid = str(r.get('order') or '').strip().upper()
+            if not oid or oid in done:
+                continue
+            o = d['orders'].get(oid)
+            if o is None:
+                miss += 1                               # отзыв по заказу вне списка плагина: считаем, не спамим
+                continue
+            if o.get('reward_at'):
+                continue                                  # награда уже выдана
+            if not o.get('buyer'):
+                continue                                  # нет ID покупателя — некому писать
+            need = int(c['review_reward_stars'])
+            if need > 0 and r.get('rating') != need:
+                continue                                  # оценка не та
+            n = max(1, min(5, int(c['review_reward_count'])))
+            pname = str(c['review_reward_pool'])
+            if pname not in c['pools']:
+                pname = rule_for(c, order_lot(o))[0]      # пул награды: заданный или как у лота заказа
+            P = pool(pname)
+            keys = [f'REVIEW-{oid}-{i + 1}' for i in range(n)]
+            taken = [P.take_free(k) for k in keys]
+            if any(t is None for t in taken):
+                for k, t in zip(keys, taken):             # всё или ничего: взятое возвращаем, повтор в следующем проходе
+                    if t is not None:
+                        P.release(k)
+                warn_once('reward_pool_' + pname, 'награда за отзыв: в пуле «' + pname + '» свободных почт не хватает для награды за отзыв', hours=3)
+                continue
+            text = render(c['review_reward_text'], order=oid, email=mail_block(taken))
+            try:
+                acc(lambda: A.chat_send(A.buyer_node(o['buyer']), text))
+            except Exception as e:
+                for k in keys:
+                    P.release(k)
+                warn_once('reward_send_err', 'награда за отзыв: не удалось отправить сообщение покупателю')
+                A.log(f'заказ #{oid}: награда за отзыв не отправлена ({type(e).__name__})', ok=False)
+                continue
+            upd(oid, reward_at=now_iso(), reward_emails=list(taken), reward_pool=pname, reward_count=len(taken))
+            done.add(oid)
+            A.log(f'заказ #{oid}: награда за отзыв отправлена ({len(taken)} почт)')
+        if miss > 0:
+            A.log(f'награда за отзыв: отзывов по заказам вне списка плагина: {miss} (награды не выдавались)')
+    except Exception as e:
+        A.log(f'награда за отзыв: ошибка {type(e).__name__}', ok=False)
+
+
 def deliver(oid, c):
     """Ждёт письма по всем ещё не выданным почтам заказа (параллельно) и шлёт каждое отдельным сообщением с пометкой почты."""
     A.as_background()
@@ -2148,6 +2219,7 @@ def tick():
         step_owner_links(c)
         step_ready(c)
         step_links(c)
+        step_review_rewards(c)
         if time.monotonic() - HOUSE['t'] >= 60:                # проверка остатка почт: раз в минуту, не на каждом быстром тике
             HOUSE['t'] = time.monotonic()
             step_pool_low(c)
@@ -2201,6 +2273,12 @@ FIELDS = [
     ('multi_text', 'Добавка к адресам, когда почт в заказе несколько ({order}, {count}, {cmd})', 'longtext', '', None, None),
     ('worker_url', 'Адрес сервиса мгновенной отправки на VPS', 'text', 'Например: http://185.214.74.60:8765. Пусто = мгновенная отправка выключена.', None, None),
     ('instant_text', 'Текст мгновенной выдачи ({order}, {link}, {email}, {cmd})', 'longtext', 'Уходит сразу после оплаты, если у лота включена мгновенная отправка.', None, None),
+    ('review_reward_on', 'Давать бонусную почту за отзыв', 'bool', 'Покупатель оставил отзыв по заказу из списка плагина — плагин сам пришлёт ему в чат заказа дополнительную почту (в том же формате, что и обычная выдача). Нужен api.my_reviews в app.py.', None, None),
+    ('review_reward_stars', 'Награждать только за отзыв с этой оценкой', 'int', '0 = награждать за любой отзыв.', 0, 5),
+    ('review_reward_count', 'Бонусных почт за один отзыв', 'int', '', 1, 5),
+    ('review_reward_pool', 'Пул бонусных почт', 'text', 'Пусто = тот же пул, что назначен лоту заказа. Укажите имя пула из списка ниже, если награду нужно брать из другого пула.', None, None),
+    ('review_reward_text', 'Текст награды за отзыв ({order}, {email})', 'longtext', '{email} — бонусные почты в том же формате, что и обычная выдача (одна строкой, несколько — списком).', None, None),
+    ('review_poll_sec', 'Как часто проверять отзывы, секунд', 'int', 'Один запрос страницы профиля с отзывами за проход.', 60, 3600),
 ]
 
 
@@ -2212,6 +2290,8 @@ SETTINGS_GROUPS = [
      ['worker_url', 'pool_low', 'link_timeout', 'link_max_age', 'mail_poll_sec', 'link_parallel', 'link_pattern']),
     ('Тексты для покупателя', 'Что уходит покупателю в чат заказа. Плейсхолдеры {order}, {email}, {cmd}, {link}, {code} подставляются автоматически.',
      ['address_text', 'link_text', 'code_text', 'nolink_text', 'expired_text', 'multi_text', 'instant_text']),
+    ('Награды за отзывы', 'Бонусная почта покупателю за отзыв по заказу из списка плагина: оценка, количество, пул и период проверки.',
+     ['review_reward_on', 'review_reward_stars', 'review_reward_count', 'review_reward_pool', 'review_reward_text', 'review_poll_sec']),
 ]
 
 
@@ -2269,6 +2349,8 @@ def panel():
         warns.append('Адрес сервиса мгновенной отправки задан, но ключ не задан: мгновенная отправка выключена. Сохраните ключ в форме выше.')
     if not c['worker_url']:
         warns.append('Адрес сервиса мгновенной отправки не задан: работает прежняя схема (адрес -> команда -> письмо).')
+    if c['review_reward_on'] and not hasattr(A, 'my_reviews'):
+        warns.append('Награда за отзыв включена, но у app.py нет api.my_reviews: награды не выдаются. Обновите app.py.')
     counts = {n: pool_counts(n) for n in c['pools']}
     for n in sorted(used_pools(c)):
         if counts.get(n) is None:
@@ -2287,6 +2369,10 @@ def panel():
         stat.append([f'Пул «{n}» (лотов: {per_pool[n]})', pool_line(counts[n])])
     stat += [['Автовыдача адреса', 'включена' if c['auto_send'] else 'выключена (кнопками)'],
              ['Автовыдача ссылки', 'включена' if c['auto_link'] else 'выключена (кнопками)'],
+             ['Награда за отзыв', ('выключена' if not c['review_reward_on'] else
+                                   f"включена: {'любая оценка' if not c['review_reward_stars'] else str(c['review_reward_stars']) + '★'}, "
+                                   f"{c['review_reward_count']} почт за отзыв, проверка каждые {c['review_poll_sec']} с, "
+                                   f"выдано наград: {sum(1 for o in orders if o.get('reward_at'))}")],
              ['Заказов в списке', len(orders)]]
     rows = []
     for o in orders[:40]:

@@ -7745,6 +7745,17 @@ class PluginApi:
                 return []
             raise
 
+    def my_reviews(self, limit=60):
+        """Отзывы, оставленные ВАШЕМУ аккаунту: лента отзывов на странице профиля /users/<me>/ (один запрос).
+        [{'rating', 'detail', 'when', 'order', 'text'}], где 'order' — id заказа FunPay без '#' ('' если не распознан).
+        Вызывать только внутри api.account."""
+        me = ACC.get('me')
+        if not isinstance(me, dict) or not me.get('uid'):
+            raise UserError('Не выполнен вход в аккаунт FunPay.')
+        _, _, text = site_request(f"/users/{me['uid']}/", ACC['key'])
+        rows = spy_parse_reviews(str(text or ''))
+        return rows[:limit] if isinstance(limit, int) and limit > 0 else rows
+
 
 class Plugin:
     def __init__(self, meta, api):
