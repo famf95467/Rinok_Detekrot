@@ -30,7 +30,7 @@ orders_poll_sec секунд читает страницу заказов (ра�
 Файлы в папке данных: mailboxes.txt (СЕКРЕТ: адрес:пароль; для других пулов mailboxes_<имя>.txt и pool_state_<имя>.json), smak_token.txt (СЕКРЕТ), pool_state.json, orders.json, settings.json,
 lots_cache.json (список ваших лотов), clean_state.json, log.csv.
 """
-import datetime, hashlib, imaplib, importlib.util, inspect, itertools, json, os, re, sys, threading, time, traceback
+import datetime, difflib, hashlib, imaplib, importlib.util, inspect, itertools, json, os, re, sys, threading, time, traceback
 import urllib.parse, urllib.request
 from email import message_from_bytes
 from email.header import decode_header, make_header
@@ -307,7 +307,7 @@ def wait_for_mail(login, password, want_link, want_code, link_re=None, code_re=N
 
 
 
-PLUGIN = {'id': 'smakmail', 'name': 'Почты SmakMail', 'tab': 'Почты', 'version': '1.5',
+PLUGIN = {'id': 'smakmail', 'name': 'Почты SmakMail', 'tab': 'Почты', 'version': '1.6',
           'description': 'Выдаёт покупателю адрес почты из вашего пула и присылает в чат ссылку и/или код из письма.'}
 
 DEFAULTS = {
@@ -556,9 +556,10 @@ def lot_opts(c, lot):
     prof = profile_values(c, rule_for(c, lot)[1])
     m = r.get('mails')
     mails = m if isinstance(m, int) and not isinstance(m, bool) and 1 <= m <= MAX_MAILS else 1
+    owner_flow = r['owner_flow'] if isinstance(r.get('owner_flow'), bool) else True
     return {'send_link': send_link, 'send_code': send_code, 'mails': mails, 'own_link': bool(own), 'link_pattern': own or prof['link_pattern'],
             'code_pattern': str(r.get('code_pattern') or '') if isinstance(r.get('code_pattern'), str) else '',
-            'instant_link': bool(r.get('instant_link'))}
+            'instant_link': bool(r.get('instant_link')) and owner_flow, 'owner_flow': owner_flow}
 
 
 def what_text(o):
@@ -968,9 +969,53 @@ def on_orders(rows, now):
         A.log('новые заказы занесены в список плагина')
 
 
+def sync_lot_titles(c):
+    """Автосинхронизация: если выбранный лот переименовали на FunPay, находим новый титул по похожести и сами обновляем выбор.
+    Иначе match_lot навсегда остаётся на старом имени и автовыдача молча перестаёт работать."""
+    try:
+        real = [str(x.get('title', '')).strip() for x in acc(lambda: A.my_lots())]
+        real = [x for x in real if x]
+        selected = list(c.get('lots') or [])
+        if not real or not selected:
+            return
+        norms = set(norm_title(x) for x in real)
+        new, changed = [], False
+        for old in selected:
+            n = norm_title(old)
+            if n in norms:                      # точное совпадение — не трогаем
+                new.append(old)
+                continue
+            best, score = None, 0.0             # самый похожий реальный титул
+            for r in real:
+                s = difflib.SequenceMatcher(None, n, norm_title(r)).ratio()
+                if s > score:
+                    best, score = r, s
+            if best is not None and score >= 0.5:
+                new.append(best)
+                changed = True
+                warn_once('lot_renamed_' + str(old)[:40],
+                         f'Лот переименован: «{str(old)[:80]}» → «{best[:80]}». Синхронизировано автоматически.')
+            else:
+                new.append(old)                  # не угадываем — оставляем как есть
+        if not changed:
+            return
+        seen, res = set(), []                    # убираем дубли, порядок сохраняем
+        for x in new:
+            k = norm_title(x)
+            if k not in seen:
+                seen.add(k)
+                res.append(x)
+        save_cfg(c, lots=res)
+        c['lots'] = res
+    except Exception:
+        return                                    # ошибка чтения лотов не должна ломать tick
+
+
 def poll_orders(c):
     """Сам читает страницу заказов (раз в orders_poll_sec) и отдаёт строки в on_orders. Раньше плагин видел новые заказы только
     тогда, когда их читал автопилот (раз в 5–20 минут): отсюда и задержка «после оплаты»."""
+    if throttle('lot_sync', 1800):                  # раз в 30 минут: авто-синк названий лотов
+        sync_lot_titles(c)
     if not hasattr(A, 'orders'):
         if throttle('no_orders_api', 6 * 3600):
             A.log('в app.py нет api.orders: новые заказы приходят только из цикла автопилота (с задержкой). Обновите app.py.', ok=False)
@@ -1755,7 +1800,8 @@ def step_owner_links(c):
         if OWNER_ACTIVE:
             return
         d = db()
-        todo = [o for o in d['orders'].values() if o.get('state') == 'new' and not instant_enabled(o, c)][:c['max_per_tick']]
+        todo = [o for o in d['orders'].values() if o.get('state') == 'new' and not instant_enabled(o, c)
+                and lot_opts(c, order_lot(o)).get('owner_flow', True)][:c['max_per_tick']]
         for order in todo:
             oid = order['id']
             qty = order.get('qty') if isinstance(order.get('qty'), int) and order.get('qty') >= 1 else 1
@@ -1786,7 +1832,10 @@ def step_addresses(c):
     if not c['auto_send']:
         return
     d = db()
-    todo = [o for o in d['orders'].values() if o['state'] in ('new', 'no_mailbox')][:c['max_per_tick']]
+    # выдача адреса после оплаты без браузера (сценарий ChatGPT: owner_flow=False).
+    # Лоты с owner_flow=True не трогаем: там заказ ведёт браузерная ветка step_owner_links.
+    todo = [o for o in d['orders'].values() if o['state'] in ('new', 'no_mailbox')
+            and not lot_opts(c, order_lot(o))['owner_flow']][:c['max_per_tick']]
     for o in todo:
         try:
             issue_address(o['id'])
@@ -2095,6 +2144,7 @@ def tick():
             return
         poll_orders(c)
         step_instant(c)
+        step_addresses(c)
         step_owner_links(c)
         step_ready(c)
         step_links(c)
@@ -2270,6 +2320,9 @@ def panel():
                 {'key': 'send_code', 'label': 'Искать и отправлять код', 'type': 'bool',
                  'help': 'Код берётся из письма. Включена и ссылка, и код: уйдут вместе (если кода в письме нет, уйдёт одна ссылка). Включён только код: ссылка не отправляется.',
                  'min': None, 'max': None, 'value': lo['send_code']},
+                {'key': 'owner_flow', 'label': 'Регистрировать аккаунт в браузере (owner flow)', 'type': 'bool',
+                 'help': 'Включено: плагин сам открывает браузер, вводит почту на сайте платформы и ловит ссылку/код из письма. Выключено (сценарий ChatGPT): покупатель сам вводит выданную почту на сайте, а по его команде плагин присылает код из письма — браузер не открывается.',
+                 'min': None, 'max': None, 'value': lo['owner_flow']},
                 {'key': 'link_pattern', 'label': 'Какую ссылку искать в этом лоте (пусто: как в профиле / стандартная)', 'type': 'text',
                  'help': 'Достаточно части адреса, например: magic-link или site.com/login. Можно и регулярное выражение.',
                  'min': None, 'max': None, 'value': str(r.get('link_pattern') or '')},
@@ -2705,9 +2758,9 @@ def a_save_lot_opts(b):
     lot = str(b.get('lot', ''))
     if norm_title(lot) not in {norm_title(x) for x in c['lots']}:
         raise_user('Этот лот не выбран в настройках плагина.')
-    for k in ('send_link', 'send_code'):
+    for k in ('send_link', 'send_code', 'owner_flow'):
         if not isinstance(b.get(k), bool):
-            raise_user('Галочки «ссылка» и «код»: нужно да/нет.')
+            raise_user('Галочки «ссылка», «код» и «браузер (owner flow)»: нужно да/нет.')
     if not (b['send_link'] or b['send_code']):
         raise_user('Включите хотя бы одно: ссылку или код.')
     instant_link = bool(b.get('instant_link', False))
@@ -2730,6 +2783,7 @@ def a_save_lot_opts(b):
     rules = {k: dict(v) for k, v in c['lot_rules'].items()}
     r = rules.setdefault(norm_title(lot), {})
     r['send_link'], r['send_code'], r['mails'] = b['send_link'], b['send_code'], int(mails)
+    r['owner_flow'] = bool(b.get('owner_flow', True))
     if instant_link:
         r['instant_link'] = True
     else:
@@ -2740,7 +2794,7 @@ def a_save_lot_opts(b):
         else:
             r.pop(k, None)
     save_cfg(c, lot_rules=rules)
-    A.log(f'лот «{lot[:50]}»: присылать ' + what_text(lot_opts(cfg(), lot)) + f', почт на заказ: {int(mails)}' + (', своя ссылка' if link_p else ''))
+    A.log(f'лот «{lot[:50]}»: присылать ' + what_text(lot_opts(cfg(), lot)) + f', почт на заказ: {int(mails)}' + (', своя ссылка' if link_p else '') + ('' if b.get('owner_flow', True) else ', без браузерной регистрации'))
     return {'note': f'Лот «{lot[:50]}»: присылать ' + what_text(lot_opts(cfg(), lot)) + '.'}
 
 
