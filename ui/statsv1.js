@@ -84,7 +84,6 @@ function svLots(){
     t.appendChild(tb);var wrap=el('div');wrap.style.overflowX='auto';wrap.appendChild(t);box.appendChild(foldWrap('sv-lotbox','Лоты из заказов',d.lots.length,wrap));
     if(!d.lots.length)box.appendChild(el('div','empty','Лотов с ID пока нет: нажмите «Загрузить детали заказов».'));
   }).catch(function(e){say(e.message,true);});}
-$('sv-lots').addEventListener('click',function(){show('merge');});
 $('sv-exp').addEventListener('click',function(){ap('/api/stat/v1/export',{days:Number($('sv-days').value)}).then(function(d){var o=$('sv-exp-out');o.textContent='Сохранено: '+d.csv+'\nи '+d.txt+'\n\n'+d.text;o.style.display='block';say('');}).catch(function(e){say(e.message,true);});});
 $('rw-add').addEventListener('click',function(){ap('/api/stat/v1/reward_add',{order:$('rw-o').value,stars:Number($('rw-s').value),units:Number($('rw-u').value)}).then(function(){say('');$('rw-o').value='';sv1All();}).catch(function(e){say(e.message,true);});});
 $('ex-add').addEventListener('click',function(){ap('/api/stat/v1/expense_add',{date:$('ex-d').value,category:$('ex-c').value,amount:$('ex-a').value,comment:$('ex-m').value}).then(function(){say('');$('ex-a').value='';$('ex-m').value='';sv1All();}).catch(function(e){say(e.message,true);});});
