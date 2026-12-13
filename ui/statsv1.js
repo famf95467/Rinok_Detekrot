@@ -59,31 +59,6 @@ $('sv-det').addEventListener('click',function(){var n=Number($('sv-lim').value)|
   $('sv-det').disabled=true;say('Загружаю детали заказов…');
   ap('/api/stat/v1/details',{limit:n}).then(function(d){$('sv-det').disabled=false;var m='Обработано заказов: '+d.done+', с ID лота: '+d.linked+', со звёздами: '+d.with_stars+', осталось: '+d.left+(d.left?'. Нажмите ещё раз.':'.')+(d.diag?' '+d.diag:'');sv1Pend();sv1Exp();sv1Set();sv1Report().then(function(){say(m);});})
    .catch(function(e){$('sv-det').disabled=false;say(e.message,true);});});
-function svLots(){
-  ap('/api/stat/v1/lots').then(function(d){
-    var box=$('sv-lotbox');box.textContent='';box.style.display='block';
-    box.appendChild(el('div','cnt','Все лоты из ваших заказов. Если лот переименовали, программа видит его как новый: у нового лота выберите старый и нажмите «Объединить», заказы сложатся вместе. Объединение можно отменить кнопкой «Разъединить». Себестоимость у объединённых берётся от оставляемого лота.'));
-    var roots=d.lots.filter(function(l){return !l.into;});
-    var t=el('table'),hr=el('tr');['Название','ID','Заказов','Последний','Тип','Объединить с'].forEach(function(c){hr.appendChild(el('th','',c));});
-    var th=el('thead');th.appendChild(hr);t.appendChild(th);var tb=el('tbody');
-    d.lots.forEach(function(l){
-      var tr=el('tr');tr.appendChild(el('td','',l.title));tr.appendChild(el('td','',l.id));tr.appendChild(el('td','num',String(l.orders)));tr.appendChild(el('td','',l.last));
-      tr.appendChild(el('td','',l.syn?'условный номер (нет в профиле)':'настоящий'));
-      var td=el('td','');
-      if(l.into){var to=d.lots.filter(function(x){return x.id===l.into;})[0];td.appendChild(el('span','','объединён с: '+(to?to.title.slice(0,50):l.into)+' '));
-        var b=el('button','b','Разъединить');b.type='button';b.addEventListener('click',function(){ap('/api/stat/v1/lot_unmerge',{from:l.id}).then(function(){svLots();sv1Report();}).catch(function(e){say(e.message,true);});});td.appendChild(b);}
-      else{var sel=el('select');sel.appendChild(el('option','','— выберите лот —'));sel.firstChild.value='';
-        roots.forEach(function(x){if(x.id===l.id)return;var o=el('option','',x.title.slice(0,60)+' ('+x.orders+')');o.value=x.id;sel.appendChild(o);});
-        var b2=el('button','b','Объединить');b2.type='button';b2.addEventListener('click',function(){
-          if(!sel.value){say('Сначала выберите, с каким лотом объединить.',true);return;}
-          var tt=roots.filter(function(x){return x.id===sel.value;})[0];
-          if(!confirm('Считать «'+l.title.slice(0,60)+'» тем же лотом, что «'+(tt?tt.title.slice(0,60):sel.value)+'»? Заказы сложатся вместе в отчёте.'))return;
-          ap('/api/stat/v1/lot_merge',{from:l.id,to:sel.value}).then(function(){say('');svLots();sv1Report();}).catch(function(e){say(e.message,true);});});
-        td.appendChild(sel);td.appendChild(b2);}
-      tr.appendChild(td);tb.appendChild(tr);});
-    t.appendChild(tb);var wrap=el('div');wrap.style.overflowX='auto';wrap.appendChild(t);box.appendChild(foldWrap('sv-lotbox','Лоты из заказов',d.lots.length,wrap));
-    if(!d.lots.length)box.appendChild(el('div','empty','Лотов с ID пока нет: нажмите «Загрузить детали заказов».'));
-  }).catch(function(e){say(e.message,true);});}
 $('sv-exp').addEventListener('click',function(){ap('/api/stat/v1/export',{days:Number($('sv-days').value)}).then(function(d){var o=$('sv-exp-out');o.textContent='Сохранено: '+d.csv+'\nи '+d.txt+'\n\n'+d.text;o.style.display='block';say('');}).catch(function(e){say(e.message,true);});});
 $('rw-add').addEventListener('click',function(){ap('/api/stat/v1/reward_add',{order:$('rw-o').value,stars:Number($('rw-s').value),units:Number($('rw-u').value)}).then(function(){say('');$('rw-o').value='';sv1All();}).catch(function(e){say(e.message,true);});});
 $('ex-add').addEventListener('click',function(){ap('/api/stat/v1/expense_add',{date:$('ex-d').value,category:$('ex-c').value,amount:$('ex-a').value,comment:$('ex-m').value}).then(function(){say('');$('ex-a').value='';$('ex-m').value='';sv1All();}).catch(function(e){say(e.message,true);});});
