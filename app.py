@@ -46,7 +46,7 @@ except ImportError:
 
 
 # ===== 1. Пути, константы, утилиты =====================================================================
-VERSION = '1.20.2'
+VERSION = '1.20.3'
 HERE = os.path.dirname(os.path.abspath(__file__))
 
 
@@ -1296,9 +1296,36 @@ LOG_TRIM_BYTES = 1024 * 1024        # журнал больше этого ра�
 LOG_TRIM_KEEP = 3000                # ...до последних столько строк (заголовок сохраняется)
 
 
+OUT_KEEP_DAYS = 7                     # отчёты CLI «parse» в out/ переписываются: храним только последние N дней
+
+
+def prune_out(days=OUT_KEEP_DAYS):
+    """out/ — CSV-отчёты разбора (по папкам на день, fetch зовёт parse --out out/<день>). Копятся бесконечно (460 шт на томе):
+    удаляем папки и файлы старше days дней по времени изменения. Свежие не трогаем — они нужны вкладкам и отчётам."""
+    cutoff = time.time() - days * 86400
+    try:
+        for name in os.listdir(OUT_DIR):
+            p = os.path.join(OUT_DIR, name)
+            try:
+                if os.path.isdir(p):
+                    newest = 0
+                    for root, _d, files in os.walk(p):
+                        for n in files:
+                            newest = max(newest, _mtime(os.path.join(root, n)))
+                    if newest and newest < cutoff:
+                        shutil.rmtree(p, ignore_errors=True)
+                elif _mtime(p) < cutoff:
+                    os.remove(p)
+            except OSError:
+                pass
+    except OSError:
+        pass
+
+
 def trim_logs():
-    """Журналы только дописываются и сами не чистятся: обрезаем до последних LOG_TRIM_KEEP строк, когда файл вырос."""
-    for path in (AUTO_LOG, MANAGE_LOG, AP_LOG):
+    """Журналы только дописываются и сами не чистятся: обрезаем до последних LOG_TRIM_KEEP строк, когда файл вырос.
+    1.20.3: добавлен confirm_log.csv — раньше не был в списке и рос бесконечно (3.5 МБ)."""
+    for path in (AUTO_LOG, MANAGE_LOG, AP_LOG, CONF_LOG):
         try:
             if not os.path.isfile(path) or os.path.getsize(path) < LOG_TRIM_BYTES:
                 continue
@@ -1348,7 +1375,7 @@ def disk_report(tag):
         print(f'[диск {tag}] {head}; всего файлов данных {sum(r[0] for r in rows) // 1048576} МБ')
         for sz, cnt, name in rows[:25]:
             print(f'[диск {tag}]   {sz / 1048576:8.2f} МБ  {cnt:6d} шт  {name}')
-        for sub in ('pages', 'backups'):
+        for sub in ('pages', 'backups', 'out'):
             d = os.path.join(DATA_DIR, sub)
             if os.path.isdir(d):
                 fl = []
@@ -1365,14 +1392,19 @@ def disk_report(tag):
 
 
 def housekeeping():
-    """Очистка тома: старые страницы категории (данные уже в history/*.csv) и разросшиеся журналы. Запуск: при старте и раз в час."""
+    """Очистка тома: старые страницы категории (данные уже в history/*.csv), старые отчёты out/, разросшиеся журналы
+    и ротация бэкапов по BACKUP_KEEP (1.20.3: prune вызывается для всех префиксов — раньше before_* чистились только
+    при новом before_*-бэкапе и могли ковиться месяцами). Запуск: при старте и раз в час."""
     disk_report('до очистки')
     try:
         with INDEX_LOCK:
             prune_pages(read_index())
     except Exception:
         pass
+    prune_out()
     trim_logs()
+    for prefix in BACKUP_KEEP:
+        backup_prune(prefix)
     disk_report('после очистки')
 
 
