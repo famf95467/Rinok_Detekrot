@@ -1,7 +1,7 @@
 <script>
 (function(){
 'use strict';
-var TABS=[['home','Главная'],['chat','Сообщения'],['confirm','Выдача'],['remind','Напоминания'],['review','Отзывы'],['sales','Продажи'],['stats','Статистика'],['acc','Мои лоты'],['merge','Объединение лотов'],['spy','Конкуренты'],['auto','Автопилот'],['plugins','Плагины']];
+var TABS=[['home','Главная'],['chat','Сообщения'],['confirm','Выдача'],['remind','Напоминания'],['review','Отзывы'],['sales','Продажи'],['stats','Статистика'],['acc','Мои лоты'],['spy','Конкуренты'],['auto','Автопилот'],['plugins','Плагины']];
 var MARKS=['скрипт','ниша','нет'],CLS={'скрипт':'s','ниша':'n','нет':'x'};
 var lots=[],filter='none',data={},view='home',pdata=null,pollT=null;
 function $(id){return document.getElementById(id);}

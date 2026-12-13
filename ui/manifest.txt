@@ -10,7 +10,6 @@ chat.html
 remind.html
 stats.html
 sales.html
-merge.html
 auto.html
 plugins.html
 confirm.html
@@ -24,7 +23,6 @@ stats.js
 confirm.js
 review.js
 statsv1.js
-merge.js
 sales.js
 tabs.js
 auto.js

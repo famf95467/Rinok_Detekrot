@@ -2,7 +2,7 @@
 var nav=$('nav');
 var NAMES={},GOF={home:'Добро пожаловать'};TABS.forEach(function(t){NAMES[t[0]]=t[1];});
 {var hb=el('button','tab',NAMES.home);hb.type='button';hb.id='tab-home';hb.addEventListener('click',function(){show('home');});nav.appendChild(hb);}
-var GROUPS=[['Заказы',['chat','confirm','remind','review']],['Торговля',['sales','stats','acc','merge','spy']],['Автоматизация',['auto','plugins']]];
+var GROUPS=[['Заказы',['chat','confirm','remind','review']],['Торговля',['sales','stats','acc','spy']],['Автоматизация',['auto','plugins']]];
 var GCOL={'Заказы':'#6b7078','Торговля':'#6b7078','Автоматизация':'#6b7078'},GEL={};
 function gsave(){try{var o={};Object.keys(GEL).forEach(function(k){o[k]=GEL[k].classList.contains('open');});localStorage.setItem('nav_groups',JSON.stringify(o));}catch(e){}}
 function gset(name,open){var g=GEL[name];if(!g)return;g.classList.toggle('open',open);g.firstChild.setAttribute('aria-expanded',open?'true':'false');}
@@ -18,7 +18,7 @@ function show(v){
   view=v;if(GOF[v]&&GEL[GOF[v]]&&!GEL[GOF[v]].classList.contains('open')){gset(GOF[v],true);gsave();}document.body.classList.toggle('on-home',v==='home');$('eb').textContent=GOF[v]||'';$('ptitle').textContent=NAMES[v]||'';
   TABS.forEach(function(t){$('v-'+t[0]).style.display=(t[0]===v)?'block':'none';$('tab-'+t[0]).className='tab'+(t[0]===v?' cur':'');});
   if(v==='home')homeLoad();if(v==='spy')spyLoad();if(v==='acc')loadAcc();
-  if(v==='chat')needLogin('ch',chatList);if(v==='remind')needLogin('rm',function(){});if(v==='confirm')cfLoad();if(v==='review')rvLoad();if(v==='auto'){apLoad(true);tgLoad();api('/api/acc/status').then(function(s){if(s.cloud&&$('im-box'))$('im-box').style.display='block';}).catch(function(){});}if(v==='merge')mgLoad();if(v==='plugins'){plLoad();if(PLG.cur)plPanel(PLG.cur);}if(v==='sales')msLoad(true);if(v==='stats')needLogin('st',function(){stReport();sv1All();});
+  if(v==='chat')needLogin('ch',chatList);if(v==='remind')needLogin('rm',function(){});if(v==='confirm')cfLoad();if(v==='review')rvLoad();if(v==='auto'){apLoad(true);tgLoad();api('/api/acc/status').then(function(s){if(s.cloud&&$('im-box'))$('im-box').style.display='block';}).catch(function(){});}if(v==='plugins'){plLoad();if(PLG.cur)plPanel(PLG.cur);}if(v==='sales')msLoad(true);if(v==='stats')needLogin('st',function(){stReport();sv1All();});
   try{history.replaceState(null,'','#'+v);}catch(e){}
 }
 Array.prototype.forEach.call(document.getElementsByName('f'),function(r){r.addEventListener('change',function(){filter=this.value;render();});});
