@@ -307,7 +307,7 @@ def wait_for_mail(login, password, want_link, want_code, link_re=None, code_re=N
 
 
 
-PLUGIN = {'id': 'smakmail', 'name': 'Почты SmakMail', 'tab': 'Почты', 'version': '1.6',
+PLUGIN = {'id': 'smakmail', 'name': 'Почты SmakMail', 'tab': 'Почты', 'version': '1.7',
           'description': 'Выдаёт покупателю адрес почты из вашего пула и присылает в чат ссылку и/или код из письма.'}
 
 DEFAULTS = {
@@ -2204,6 +2204,33 @@ FIELDS = [
 ]
 
 
+# 1.7: настройки панели разбиты на смысловые группы (вместо одной плоской формы из 22 полей).
+SETTINGS_GROUPS = [
+    ('Выбор лотов и автоотправка', 'Какие лоты обслуживать и какие автоотправки включать.',
+     ['lots', 'auto_send', 'auto_link', 'ready_cmd', 'orders_poll_sec', 'ready_poll_sec', 'max_per_tick', 'max_age_hours']),
+    ('Письма и сервис ссылок', 'Подключение к ящикам SmakMail, сколько ждать письмо и как искать ссылку.',
+     ['worker_url', 'pool_low', 'link_timeout', 'link_max_age', 'mail_poll_sec', 'link_parallel', 'link_pattern']),
+    ('Тексты для покупателя', 'Что уходит покупателю в чат заказа. Плейсхолдеры {order}, {email}, {cmd}, {link}, {code} подставляются автоматически.',
+     ['address_text', 'link_text', 'code_text', 'nolink_text', 'expired_text', 'multi_text', 'instant_text']),
+]
+
+
+def settings_blocks(c):
+    """Группированные блоки настроек вместо одной плоской формы: каждая группа — отдельный блок со своим заголовком и кнопкой «Сохранить».
+    a_save_settings merge-ит только переданные ключи, поэтому частичное сохранение безопасно."""
+    by_key = {k: (k, lb, tp, hp, mn, mx) for k, lb, tp, hp, mn, mx in FIELDS}
+    out = []
+    for title, help_, keys in SETTINGS_GROUPS:
+        fields = []
+        for k in keys:
+            k, lb, tp, hp, mn, mx = by_key[k]
+            fields.append(dict({'key': k, 'label': lb, 'type': tp, 'help': hp, 'min': mn, 'max': mx, 'value': c[k]},
+                               **({'options': lot_options(c)} if tp == 'multi' else {})))
+        out.append({'group': 'general', 'title': title, 'help': help_,
+                    'action': 'save_settings', 'data': {}, 'fields': fields, 'buttons': []})
+    return out
+
+
 MB_HELP = ('По ящику на строку. Пароли на экран не выводятся. После первой отправки magic link ящик помечается использованным и не выдаётся другим заказам, '
            'но остаётся закреплён за исходным заказом, чтобы повторная команда !ссылка могла получить новое письмо. Наличие письма само по себе ящик не удаляет. '
            'Что можно: УДАЛИТЬ ящик (сотрите строку), ДОБАВИТЬ (новая строка адрес:пароль), '
@@ -2352,10 +2379,7 @@ def panel():
         'warnings': warns,
         'status': stat,
         'settings_open': not token(),
-        'settings': {'group': 'general', 'action': 'save_settings', 'fields': [
-            dict({'key': k, 'label': lb, 'type': tp, 'help': hp, 'min': mn, 'max': mx, 'value': c[k]},
-                 **({'options': lot_options(c)} if tp == 'multi' else {})) for k, lb, tp, hp, mn, mx in FIELDS]},
-        'blocks': blocks,
+        'blocks': settings_blocks(c) + blocks,
         'forms': forms,
         'buttons': buttons,
         'tables': [
