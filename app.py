@@ -7716,8 +7716,38 @@ class PluginApi:
         return rows
 
     def my_lots(self):
-        """Лоты вашего аккаунта: [{id, title, section, price}] (один запрос страницы профиля). Вызывать только внутри api.account."""
-        return [{'id': r['id'], 'title': r['title'], 'section': r['section'], 'price': r['price']} for r in load_offers()['rows']]
+        """Лоты вашего аккаунта: [{id, node, title, section, price}] (один запрос страницы профиля). Вызывать только внутри api.account."""
+        return [{'id': r['id'], 'node': r.get('node', ''), 'title': r['title'], 'section': r['section'], 'price': r['price']}
+                for r in load_offers()['rows']]
+
+    def set_price(self, node, offer, price):
+        """Автоматически ставит цену своего лота (один POST offerSave). Для плагинов ценовых экспериментов.
+        Вызывать только внутри api.account. Возвращает {'changed': bool}."""
+        if not ACC['key']:
+            raise UserError('Не выполнен вход в аккаунт FunPay.')
+        node, offer = str(node), str(offer)
+        if not re.fullmatch(r'\d{1,10}', node) or not re.fullmatch(r'\d{1,15}', offer):
+            raise UserError('Неверный номер лота или категории.')
+        try:
+            p = float(str(price).replace(',', '.'))
+        except ValueError:
+            raise UserError('Цена должна быть числом.')
+        page = f'/lots/offerEdit?node={node}&offer={offer}'
+        _, _, html = site_request(page, ACC['key'])
+        soup = BeautifulSoup(html, 'html.parser')
+        form = find_form(soup)
+        if not form:
+            raise UserError('Форма редактирования лота не найдена.')
+        fields, boxes, cbs = form_fields(form)
+        real = find_name('price', set(fields) | set(boxes))
+        if not real:
+            raise UserError('В форме лота нет поля цены.')
+        new, changes = apply_sets(fields, boxes, cbs, [f'{real}={p}'])
+        if not changes:
+            return {'changed': False}
+        submit_form(ACC['key'], form, html, new, page, changes)
+        AMOUNTS.pop(offer, None)
+        return {'changed': True}
 
     def as_background(self):
         """Для потоков, которые плагин запускает сам: запросы аккаунта из них идут с низким приоритетом, как у автопилота."""
