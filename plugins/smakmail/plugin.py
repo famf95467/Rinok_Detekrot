@@ -2427,9 +2427,11 @@ def panel():
     stat += [['Автовыдача адреса', 'включена' if c['auto_send'] else 'выключена (кнопками)'],
              ['Автовыдача ссылки', 'включена' if c['auto_link'] else 'выключена (кнопками)'],
              ['Награда за отзыв', ('выключена' if not c['review_reward_on'] else
-                                   f"включена: {'любая оценка' if not c['review_reward_stars'] else str(c['review_reward_stars']) + '★'}, "
+                                   f"включена: {'любая оценка' if not c['review_reward_stars'] else 'оценка не выше ' + str(c['review_reward_stars']) + '★'}, "
                                    f"{c['review_reward_count']} почт за отзыв, проверка каждые {c['review_poll_sec']} с, "
                                    f"выдано наград: {sum(1 for o in orders if o.get('reward_at'))}")],
+             ['Просьба об отзыве', ('выключена' if not c['review_ask_on'] else
+                                     f"включена: после подтверждения заказа, не более 1 раза на клиента, отправлено: {sum(1 for o in orders if o.get('ask_at'))}")],
              ['Заказов в списке', len(orders)]]
     rows = []
     for o in orders[:40]:
