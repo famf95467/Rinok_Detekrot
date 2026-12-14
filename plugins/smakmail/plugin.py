@@ -2042,10 +2042,15 @@ def step_review_asks(c):
                 o['updated'] = now_iso()
                 changed = True
                 continue
+            if float(o.get('ask_retry_at') or 0) > time.time():
+                continue                                  # после ошибки отправки ждём 10 минут (rate-limit FunPay)
             text = render(c['review_ask_text'], order=oid)
             try:
                 acc(lambda: A.chat_send(A.buyer_node(buyer), text))
             except Exception as e:
+                o['ask_retry_at'] = time.time() + 600     # повтор через 10 минут
+                o['updated'] = now_iso()
+                changed = True
                 warn_once('ask_send_err', 'просьба об отзыве: не удалось отправить сообщение покупателю')
                 A.log(f'заказ #{oid}: просьба об отзыве не отправлена ({type(e).__name__})', ok=False)
                 continue
