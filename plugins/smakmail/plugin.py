@@ -1986,8 +1986,8 @@ def step_review_rewards(c):
             if not o.get('buyer'):
                 continue                                  # нет ID покупателя — некому писать
             need = int(c['review_reward_stars'])
-            if need > 0 and int(r.get('rating') or 0) > need:
-                continue                                  # оценка выше порога (награда за оценку не выше N)
+            if need > 0 and int(r.get('rating') or 0) < need:
+                continue                                  # оценка ниже порога (награда за оценку N и выше)
             n = max(1, min(5, int(c['review_reward_count'])))
             pname = str(c['review_reward_pool'])
             if pname not in c['pools']:
@@ -2334,7 +2334,7 @@ FIELDS = [
     ('worker_url', 'Адрес сервиса мгновенной отправки на VPS', 'text', 'Например: http://185.214.74.60:8765. Пусто = мгновенная отправка выключена.', None, None),
     ('instant_text', 'Текст мгновенной выдачи ({order}, {link}, {email}, {cmd})', 'longtext', 'Уходит сразу после оплаты, если у лота включена мгновенная отправка.', None, None),
     ('review_reward_on', 'Давать бонусную почту за отзыв', 'bool', 'Покупатель оставил отзыв по заказу из списка плагина — плагин сам пришлёт ему в чат заказа дополнительную почту (в том же формате, что и обычная выдача). Нужен api.my_reviews в app.py.', None, None),
-    ('review_reward_stars', 'Порог оценки: награждать за отзыв не выше', 'int', 'Награда выдаётся, если оценка покупателя не выше указанного порога (например, 5 = «5 или меньше»). 0 = награждать за любой отзыв.', 0, 5),
+    ('review_reward_stars', 'Порог оценки: награждать за оценку N и выше', 'int', 'Награда выдаётся, если оценка покупателя не ниже указанного порога (например, 4 = за 4 и 5 звёзд, 5 = только за 5). 0 = награждать за любой отзыв.', 0, 5),
     ('review_ask_on', 'Просить отзыв после подтверждения заказа', 'bool', '1.9: когда покупатель подтвердил заказ, плагин один раз пришлёт ему в чат заказа просьбу об отзыве. Не более одного раза на покупателя.', None, None),
     ('review_ask_text', 'Текст просьбы об отзыве ({order})', 'longtext', '', None, None),
     ('review_reward_count', 'Бонусных почт за один отзыв', 'int', '', 1, 5),
@@ -2432,7 +2432,7 @@ def panel():
     stat += [['Автовыдача адреса', 'включена' if c['auto_send'] else 'выключена (кнопками)'],
              ['Автовыдача ссылки', 'включена' if c['auto_link'] else 'выключена (кнопками)'],
              ['Награда за отзыв', ('выключена' if not c['review_reward_on'] else
-                                   f"включена: {'любая оценка' if not c['review_reward_stars'] else 'оценка не выше ' + str(c['review_reward_stars']) + '★'}, "
+                                   f"включена: {'любая оценка' if not c['review_reward_stars'] else 'оценка ' + str(c['review_reward_stars']) + '★ и выше'}, "
                                    f"{c['review_reward_count']} почт за отзыв, проверка каждые {c['review_poll_sec']} с, "
                                    f"выдано наград: {sum(1 for o in orders if o.get('reward_at'))}")],
              ['Просьба об отзыве', ('выключена' if not c['review_ask_on'] else
