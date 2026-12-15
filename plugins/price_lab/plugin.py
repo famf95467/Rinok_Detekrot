@@ -225,8 +225,10 @@ def tick():
 
 # ---------------------------------------------------------------- статистика
 def stats_rows(c):
-    """По каждому лоту и уровню цены: сколько заказов (спрос) и суммарная выручка. Отметки максимума."""
+    """По каждому лоту и уровню цены: сколько заказов (спрос) и суммарная выручка.
+    Перечисляет ВСЕ цены цикла (спрос 0 тоже виден) + цены, встреченные в заказах. Отметки максимума."""
     d = state()
+    cycle = parse_prices(c['prices'])
     per_lot = {}
     for o in d['orders'].values():
         lot, p = str(o.get('lot')), float(o.get('price') or 0)
@@ -235,16 +237,18 @@ def stats_rows(c):
         cell['n'] += 1
         cell['rev'] += p
     titles = {str(x.get('id')): str(x.get('title', ''))[:60] for x in lots_cache()}
+    lots = sorted({str(x).strip() for x in c['lot_ids'] if str(x).strip()} | set(per_lot))
     tables = []
-    for lot in sorted(per_lot):
-        cells = per_lot[lot]
-        if not cells:
+    for lot in lots:
+        cells = per_lot.get(lot, {})
+        prices = sorted(set(cycle) | set(cells))       # все цены цикла + цены из заказов (если цикл сменили)
+        if not prices:
             continue
-        max_n = max(c2['n'] for c2 in cells.values())
-        max_rev = max(c2['rev'] for c2 in cells.values())
+        max_n = max((c2['n'] for c2 in cells.values()), default=0)
+        max_rev = max((c2['rev'] for c2 in cells.values()), default=0.0)
         rows = []
-        for p in sorted(cells):
-            c2 = cells[p]
+        for p in prices:
+            c2 = cells.get(p) or {'n': 0, 'rev': 0.0}
             marks = []
             if c2['n'] == max_n and max_n > 0:
                 marks.append('макс. спрос')
