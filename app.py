@@ -7292,7 +7292,7 @@ BACKUP_KEEP = {'auto_': 3, 'manual_': 2, 'before_import_': 2, 'before_update_': 
 BACKUP_MIN_FREE = 100 * 1024 * 1024                  # 1.20.1: было 300 МБ, на томе 500 МБ копии не делались бы вообще
 BACKUP_LOCK = threading.Lock()
 BACKUP_NAME = re.compile(r'(auto|manual|before_import|before_update)_[0-9_\-]{8,20}\.zip')
-BACKUP_DIRS = ('history', 'reports', 'tickets', 'pages_own', 'out')
+BACKUP_DIRS = ('history', 'reports', 'tickets', 'pages_own', 'out', 'plugins_data')  # 22.12: +plugins_data (настройки/пулы/статистика плагинов) — по запросу пользователя, чтобы слёт тома не обнулял их
 
 
 def backup_files(with_pages=False):
@@ -7607,7 +7607,7 @@ def h_security_ack(_b=None):
 # Подгрузка: при запуске программа читает plugins/*/plugin.py. Новый плагин = положить папку и перезапустить программу.
 # Раздел «Плагины» показывает найденные плагины, ошибки загрузки, панель каждого плагина (статус, настройки, кнопки, журнал).
 # Плагин включается ОТДЕЛЬНО (по умолчанию выключен: тогда он ничего не делает и не получает событий) и хранит данные в
-# DATA_DIR/plugins_data/<id>/ (эта папка в резервные копии и в zip-импорт НЕ входит: там могут лежать секреты).
+# DATA_DIR/plugins_data/<id>/ (22.12: с 1.20.x входит в резервную копию export_zip — там секреты, копия только на своём томе и на ПК).
 # Что плагину доступно (объект api, ровно эти методы, остальное app.py ему не отдаёт):
 #     api.id, api.data_dir                       папка данных плагина
 #     api.settings() / api.save_settings(dict)   настройки (JSON; секреты сюда не класть)
@@ -8134,7 +8134,7 @@ class Handler(BaseHTTPRequestHandler):
 
 
 IMPORT_MAX = 300 * 1024 * 1024
-IMPORT_DIRS = {'history', 'reports', 'tickets', 'pages', 'pages_own', 'out'}
+IMPORT_DIRS = {'history', 'reports', 'tickets', 'pages', 'pages_own', 'out', 'plugins_data'}  # 22.12: +plugins_data (парный к BACKUP_DIRS)
 
 
 def import_zip(data):
