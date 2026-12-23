@@ -351,13 +351,25 @@ DEFAULTS = {
     'review_poll_sec': 300,        # как часто читать ленту отзывов, секунд
     'review_ask_on': False,        # 1.9: просьба об отзыве после подтверждения заказа — не более 1 раза на покупателя
     'review_ask_text': ('Спасибо за заказ #{order}! Если всё прошло хорошо, пожалуйста, оставьте отзыв — это очень помогает.'),
+    'welcome_link_text': ('✅ Заказ #{order} принят! Инструкция:\n'
+                          '1. Скоро придёт сообщение со всеми вашими почтами и ссылками для входа (почта 1, почта 2 — по списку).\n'
+                          '2. Откройте каждую ссылку сразу: она одноразовая и действует 10 минут — вы сразу войдёте в аккаунт.\n'
+                          '3. Почт несколько: входите в аккаунты по одному — после одного выйдите из него (или откройте новое в режиме инкогнито), потом следующий.\n'
+                          '4. Ссылка истекла или не пришла — напишите {cmd} в этот чат (не чаще раза в минуту).'),
+    'welcome_code_text': ('✅ Заказ #{order} принят! Инструкция:\n'
+                          '1. Скоро придёт сообщение с почтой, закреплённой за вашим заказом.\n'
+                          '2. Введите эту почту на сайте: Войдите → введите почту → «Продолжить по email».\n'
+                          '3. Сайт отправит на эту почту код. Напишите здесь {cmd} — и я пришлю код.\n'
+                          '4. Код одноразовый и действует 15 минут: введите его сразу.\n'
+                          '5. Почт несколько: обрабатывайте по одной — после одного аккаунта выйдите из него (или инкогнито), потом следующий.'),
 }
 PROFILE_KEYS = ('address_text', 'link_text', 'code_text', 'nolink_text', 'ready_cmd', 'link_pattern')
 POOL_NAME_RE = re.compile(r'[\w-]{1,24}')
 MAX_POOLS, MAX_PROFILES = 20, 20
 TEXT_VARS = {'address_text': ('order', 'email', 'cmd', 'item'), 'link_text': ('order', 'link', 'email'), 'code_text': ('order', 'code', 'email'),
              'nolink_text': ('order', 'cmd', 'email'), 'expired_text': ('order', 'cmd', 'email'), 'multi_text': ('order', 'count', 'cmd'),
-             'instant_text': ('order', 'link', 'email', 'cmd'), 'review_reward_text': ('order', 'email'), 'review_ask_text': ('order',)}
+             'instant_text': ('order', 'link', 'email', 'cmd'), 'review_reward_text': ('order', 'email'), 'review_ask_text': ('order',),
+             'welcome_link_text': ('order', 'cmd'), 'welcome_code_text': ('order', 'cmd')}
 MAX_MAILS = 5                                   # сколько почт можно выдавать на одну штуку заказа
 MAX_TOTAL_MAILS = 10                            # всего на один заказ (штук × почт на штуку); больше: заказ уходит на ручной разбор
 OLD_TEXTS = {    # прежние стандартные тексты: если они так и стоят в настройках, заменяются новыми
@@ -765,7 +777,7 @@ def instant_enabled(o, c=None):
 
 
 def instant_command(oid, c):
-    """Команда !ссылка у мгновенного заказа: не чаще раза в минуту, иначе новый job на VPS."""
+    """Команда !ссылка у мгновенного заказа: не чаще раза в минуту; берёт ссылки ВСЕХ почт заказа одним сообщением."""
     t = time.time()
     if t - INSTANT_LAST.get(oid, 0) < 60:
         try:
@@ -775,31 +787,60 @@ def instant_command(oid, c):
         return
     INSTANT_LAST[oid] = t
     o = get(oid)
-    addr = str(o.get('owner_mailbox') or '')
-    pw = owner_password_for(addr)
-    if not pw:
-        upd(oid, state='instant_failed', note='нет пароля почты в whitelist для повторной выдачи')
+    addrs = [str(x).strip() for x in (o.get('owner_mailboxes') or []) if str(x).strip()]
+    if not addrs and str(o.get('owner_mailbox') or '').strip():
+        addrs = [str(o['owner_mailbox']).strip()]
+    if not addrs:
+        upd(oid, state='instant_failed', note='нет почт заказа: нечего выдавать повторно')
         return
-    threading.Thread(target=instant_refetch, args=(oid, addr, pw, c), daemon=True, name=f'instant-{oid}').start()
+    threading.Thread(target=instant_refetch_all, args=(oid, addrs, c), daemon=True, name=f'instant-{oid}').start()
 
 
-def instant_refetch(oid, email_addr, password, c):
-    """Повторная команда !ссылка: новый job на VPS, новая ссылка в чат (не чаще раза в минуту — решает instant_command)."""
+def multi_links_text(oid, links, cmd):
+    """Одно структурированное сообщение для заказа с несколькими почтами: почта 1, почта 2, … + один общий хвост."""
+    lines = [f'📧 Почты заказа #{oid} — {len(links)} шт. Входите по одной:']
+    for i, (em, lnk) in enumerate(links, 1):
+        lines.append(f'Почта {i}: {em}\n{lnk}')
+    lines.append('Каждая ссылка одноразовая и действует 10 минут — открывайте сразу. '
+                 'После входа в один аккаунт выйдите из него (или инкогнито), потом входите в следующий. '
+                 f'Ссылка истекла — напишите {cmd} в этот чат (не чаще раза в минуту).')
+    return '\n'.join(lines)
+
+
+def instant_refetch_all(oid, addrs, c):
+    """Повторная команда !ссылка: новый job на VPS для КАЖДОЙ почты заказа; все ссылки одним сообщением (не чаще раза в минуту — решает instant_command)."""
     A.as_background()
     try:
-        link = instant_get_link(oid, email_addr, password, *worker_cfg(c), c)
-        if not link:
+        url, key = worker_cfg(c)
+        links, errors = [], []
+        for em in addrs:
+            pw = owner_password_for(em)
+            if not pw:
+                errors.append(em)
+                continue
+            link = instant_get_link(oid, em, pw, url, key, c)
+            if link:
+                links.append((em, link))
+            else:
+                errors.append(em)
+        if not links:
             upd(oid, note='повторная ссылка не получена: сервис не ответил')
             return
         cc = order_cfg(get(oid), c)
-        text = render(cc['instant_text'], order=oid, link=link, email=email_addr, cmd=commands(cc)[0])
+        cmd = commands(cc)[0]
+        if len(links) > 1:
+            text = multi_links_text(oid, links, cmd)
+        else:
+            em, lnk = links[0]
+            text = render(cc['instant_text'], order=oid, link=lnk, email=em, cmd=cmd)
         try:
             A.chat_send(A.buyer_node(get(oid)['buyer']), text)
         except Exception as e:
             upd(oid, note='повторная ссылка не ушла в чат: ' + str(e)[:100])
             return
-        upd(oid, state='link_sent', instant_sent_at=now_iso(), note='')
-        A.log(f'заказ #{oid}: повторная команда !ссылка: новая ссылка отправлена')
+        note = (', ссылок нет: ' + ', '.join(errors)) if errors else ''
+        upd(oid, state='link_sent', instant_sent_at=now_iso(), note=note)
+        A.log(f'заказ #{oid}: повторная команда !ссылка: отправлено ссылок {len(links)} из {len(addrs)}')
     except Exception as e:
         A.log(f'заказ #{oid}: ошибка повторной выдачи: {type(e).__name__}', ok=False)
 
@@ -869,18 +910,22 @@ def instant_worker(oid, c):
             return
         cc = order_cfg(get(oid), c)
         cmd = commands(cc)[0]
+        if len(links) > 1:
+            messages = [('все', multi_links_text(oid, links, cmd))]
+        else:
+            em, lnk = links[0]
+            messages = [(em, render(cc['instant_text'], order=oid, link=lnk, email=em, cmd=cmd))]
         sent, chat_failed = [], []
-        for em, lnk in links:
-            text = render(cc['instant_text'], order=oid, link=lnk, email=em, cmd=cmd)
+        for label, text in messages:
             try:
                 res = acc(lambda: A.chat_send(A.buyer_node(get(oid)['buyer']), text))
                 err = res.get('error_site') or ''
             except Exception as e:
                 err = str(e)[:120] or 'ошибка'
             if err:
-                chat_failed.append((em, err))
+                chat_failed.append((label, err))
             else:
-                sent.append(em)
+                sent.append(label)
                 time.sleep(1.0)
         if not sent:
             err0 = chat_failed[0][1] if chat_failed else 'ошибка'
@@ -894,7 +939,7 @@ def instant_worker(oid, c):
             note = (note + '; ссылок нет: ' + ', '.join(errors)) if note else ', ссылок нет: ' + ', '.join(errors)
         upd(oid, state='link_sent', instant_sent_at=now_iso(), note=note)
         INSTANT_LAST[oid] = time.time()
-        A.log(f'заказ #{oid}: мгновенная отправка: ссылок {len(sent)} из {len(boxes)}' + (f', чат не принял {len(chat_failed)}' if chat_failed else ''))
+        A.log(f'заказ #{oid}: мгновенная отправка: сообщений {len(sent)}, ссылок {len(links)} из {len(boxes)}' + (f', чат не принял {len(chat_failed)}' if chat_failed else ''))
     except Exception as e:
         upd(oid, state='instant_failed', note='ошибка мгновенной отправки: ' + type(e).__name__)
         A.log(f'заказ #{oid}: ошибка мгновенной отправки: {type(e).__name__}', ok=False)
@@ -922,6 +967,32 @@ def step_instant(c):
             INSTANT_ACTIVE.add(oid)
         threading.Thread(target=instant_worker, args=(oid, c), daemon=True, name=f'instant-{oid}').start()
         started += 1
+
+
+def step_welcome(c):
+    """Инструкция после оплаты: одно сообщение на заказ, сразу при появлении state 'new' (до выдачи данных).
+    Текст выбирается по типу лота: со ссылкой — welcome_link_text, с кодом — welcome_code_text."""
+    if not c['auto_send']:
+        return
+    d = db()
+    for o in list(d['orders'].values()):
+        if o['state'] != 'new' or o.get('welcome_at') or not o.get('buyer'):
+            continue
+        oid = o['id']
+        cc = order_cfg(o, c)
+        opts = lot_opts(c, order_lot(o))
+        text = render(cc['welcome_link_text' if opts['send_link'] else 'welcome_code_text'], order=oid, cmd=commands(cc)[0])
+        try:
+            res = acc(lambda: A.chat_send(A.buyer_node(o['buyer']), text))
+            err = res.get('error_site') or ''
+        except Exception as e:
+            A.log(f'заказ #{oid}: инструкция не отправлена ({str(e)[:100]})', ok=False)
+            continue
+        if err:
+            continue
+        upd(oid, welcome_at=now_iso())
+        A.log(f'заказ #{oid}: инструкция после оплаты отправлена')
+        time.sleep(1.0)
 
 
 # ---------------------------------------------------------------- события: новые заказы
@@ -2279,6 +2350,7 @@ def tick():
         if not c['lots']:
             return
         poll_orders(c)
+        step_welcome(c)
         step_instant(c)
         step_addresses(c)
         step_owner_links(c)
@@ -2338,7 +2410,9 @@ FIELDS = [
     ('expired_text', 'Текст «письмо просрочено» ({order}, {cmd}, {email})', 'longtext', 'Уходит, если письмо было, но старше времени действия, а свежего нет.', None, None),
     ('multi_text', 'Добавка к адресам, когда почт в заказе несколько ({order}, {count}, {cmd})', 'longtext', '', None, None),
     ('worker_url', 'Адрес сервиса мгновенной отправки на VPS', 'text', 'Например: http://185.214.74.60:8765. Пусто = мгновенная отправка выключена.', None, None),
-    ('instant_text', 'Текст мгновенной выдачи ({order}, {link}, {email}, {cmd})', 'longtext', 'Уходит сразу после оплаты, если у лота включена мгновенная отправка.', None, None),
+    ('instant_text', 'Текст мгновенной выдачи ({order}, {link}, {email}, {cmd})', 'longtext', 'Уходит сразу после оплаты, если у лота включена мгновенная отправка. При нескольких почтах в заказе вместо него уходит одно общее сообщение «Почта 1… Почта 2…».', None, None),
+    ('welcome_link_text', 'Инструкция после оплаты — лоты со ссылкой ({order}, {cmd})', 'longtext', 'Уходит покупателю один раз сразу после оплаты: что делать с ссылкой. Плейсхолдеры: {order}, {cmd}.', None, None),
+    ('welcome_code_text', 'Инструкция после оплаты — лоты с кодом ({order}, {cmd})', 'longtext', 'Уходит покупателю один раз сразу после оплаты: как ввести почту и получить код. Плейсхолдеры: {order}, {cmd}.', None, None),
     ('review_reward_on', 'Давать бонусную почту за отзыв', 'bool', 'Покупатель оставил отзыв по заказу из списка плагина — плагин сам пришлёт ему в чат заказа дополнительную почту (в том же формате, что и обычная выдача). Нужен api.my_reviews в app.py.', None, None),
     ('review_reward_stars', 'Порог оценки: награждать за оценку N и выше', 'int', 'Награда выдаётся, если оценка покупателя не ниже указанного порога (например, 4 = за 4 и 5 звёзд, 5 = только за 5). 0 = награждать за любой отзыв.', 0, 5),
     ('review_ask_on', 'Просить отзыв после подтверждения заказа', 'bool', '1.9: когда покупатель подтвердил заказ, плагин один раз пришлёт ему в чат заказа просьбу об отзыве. Не более одного раза на покупателя.', None, None),
@@ -2357,7 +2431,7 @@ SETTINGS_GROUPS = [
     ('Письма и сервис ссылок', 'Подключение к ящикам SmakMail, сколько ждать письмо и как искать ссылку.',
      ['worker_url', 'pool_low', 'link_timeout', 'link_max_age', 'mail_poll_sec', 'link_parallel', 'link_pattern']),
     ('Тексты для покупателя', 'Что уходит покупателю в чат заказа. Плейсхолдеры {order}, {email}, {cmd}, {link}, {code} подставляются автоматически.',
-     ['address_text', 'link_text', 'code_text', 'nolink_text', 'expired_text', 'multi_text', 'instant_text']),
+     ['address_text', 'link_text', 'code_text', 'nolink_text', 'expired_text', 'multi_text', 'instant_text', 'welcome_link_text', 'welcome_code_text']),
     ('Награды за отзывы', 'Бонусная почта покупателю за отзыв по заказу из списка плагина: оценка, количество, пул и период проверки.',
      ['review_reward_on', 'review_reward_stars', 'review_reward_count', 'review_reward_pool', 'review_reward_text', 'review_poll_sec', 'review_ask_on', 'review_ask_text']),
 ]
