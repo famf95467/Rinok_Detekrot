@@ -1112,7 +1112,8 @@ def issue_address(oid, manual=False):
         cnt, last, _n = buyer_snapshot(node)
         upd(oid, state='sending_addr', email=taken[0], emails=list(taken), done=[], pool=pname, base_count=cnt, base_hash=last, note='')
         state['sent_journal'] = True                     # с этого момента исход неясен, если связь оборвётся
-        text = render(c['address_text'], order=oid, email=mail_block(taken), cmd=commands(c)[0], item=o.get('title', ''))
+        # «Товар:» показываем как имя выбранного лота (o['lot']) — в o['title'] со страницы заказов прилипает категория («Продажа», «Без подписки» и т.п.)
+        text = render(c['address_text'], order=oid, email=mail_block(taken), cmd=commands(c)[0], item=order_lot(o))
         if len(taken) > 1:
             text += '\n' + render(c['multi_text'], order=oid, count=len(taken), cmd=commands(c)[0])
         return A.chat_send(node, text)
@@ -1972,10 +1973,12 @@ def step_review_rewards(c):
             return
         d = db()
         miss = 0
+        rewarded = list(_read('rewarded_orders.json', []))     # глобальный дедуп наград: переживает удаление/слёт записи заказа
+        rewarded_set = set(rewarded)
         done = set()                                  # заказы, обработанные в этом проходе (лента могла повторить заказ)
         for r in reviews or []:
             oid = str(r.get('order') or '').strip().upper()
-            if not oid or oid in done:
+            if not oid or oid in done or oid in rewarded_set:
                 continue
             o = d['orders'].get(oid)
             if o is None:
@@ -2012,6 +2015,9 @@ def step_review_rewards(c):
                 continue
             upd(oid, reward_at=now_iso(), reward_emails=list(taken), reward_pool=pname, reward_count=len(taken))
             done.add(oid)
+            rewarded_set.add(oid)
+            rewarded.append(oid)
+            _write('rewarded_orders.json', rewarded[-1000:])    # держим последние 1000 наградных заказов
             A.log(f'заказ #{oid}: награда за отзыв отправлена ({len(taken)} почт)')
         if miss > 0:
             A.log(f'награда за отзыв: отзывов по заказам вне списка плагина: {miss} (награды не выдавались)')
