@@ -517,9 +517,55 @@ def db():
     return d
 
 
+# --- реестр выданных: только добавление, никогда не обрезается (защита от двойной выдачи) ---
+ISSUED_STATES = ('link_sent', 'addr_sent')
+
+def read_issued():
+    """dict реестра; {} если файла ещё нет; None если файл есть, но не читается."""
+    try:
+        with open(_path('issued.json'), encoding='utf-8') as f:
+            reg = json.load(f)
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        A.log('issued.json не читается: %s' % e)
+        return None
+    if not isinstance(reg, dict):
+        A.log('issued.json: неверный формат')
+        return None
+    return reg
+
+def sync_issued(orders):
+    """Дописывает в реестр все выданные заказы. False, если реестр повреждён."""
+    with STATE_LOCK:
+        reg = read_issued()
+        if reg is None:
+            return False  # повреждённый файл не перезаписываем
+        added = False
+        for oid, o in orders.items():
+            if o.get('state') in ISSUED_STATES and str(oid) not in reg:
+                reg[str(oid)] = {'state': o['state'], 'at': o.get('updated') or now_iso()}
+                added = True
+        if added:
+            _write('issued.json', reg)
+        return True
+
+def restore_from_issued(d, oid):
+    """True, если заказ выдавался ранее и его нельзя заводить как новый."""
+    reg = read_issued()
+    if reg is None:
+        return True  # реестр не читается: не заводим и не выдаём (безопаснее)
+    rec = reg.get(str(oid))
+    if rec is None:
+        return False
+    d['orders'][oid] = {'state': 'skipped', 'updated': now_iso(),
+                        'note': 'выдавался ранее (issued-реестр)'}
+    return True
+
 def save_db(d):
     orders = d['orders']
-    if len(orders) > 1500:                      # храним последние 1000 по времени обновления
+    safe = sync_issued(orders)  # сначала реестр, потом обрезка
+    if safe and len(orders) > 1500:              # храним последние 1000 по времени обновления
         keep = sorted(orders.items(), key=lambda kv: kv[1].get('updated', ''))[-1000:]
         d['orders'] = dict(keep)
     _write('orders.json', d)
@@ -1026,6 +1072,9 @@ def on_orders(rows, now):
                     d['orders'][oid]['confirmed_at'] = now_iso()   # 1.9: заказ подтверждён — один раз просим отзыв
                     d['orders'][oid]['updated'] = now_iso()
                     changed = True
+                continue
+            if restore_from_issued(d, oid):
+                changed = True   # заказ уже выдавался: не заводим как новый, двойную выдачу не делаем
                 continue
             title = str(r.get('title') or '')
             lot = match_lot(title, c['lots'])
